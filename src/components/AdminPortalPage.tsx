@@ -1,6 +1,7 @@
 'use client';
 
 import dynamic from 'next/dynamic';
+import Image from 'next/image';
 import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import {
@@ -13,13 +14,20 @@ import {
 import {
   ArrowLeft,
   ArrowRight,
+  Ban,
+  CheckCircle2,
+  DollarSign,
+  EyeOff,
+  KeyRound,
   Lock,
   LogOut,
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
 } from 'lucide-react';
 import { verifyAdminSession } from '@/lib/api-client';
+import { BILLING_CONSTANTS } from '@/lib/billing';
 import { getFirebaseClientAuth, isFirebaseConfigured } from '@/lib/firebase-client';
 
 // Code-split AdminConsole so unauthorized visitors never download admin dashboard JS
@@ -61,6 +69,86 @@ const GOOGLE_MARK = (
 );
 
 type RoleState = 'idle' | 'checking' | 'admin' | 'denied' | 'error';
+type AdminPreviewTab = 'rbac' | 'costs' | 'privacy';
+type RbacActor = 'admin' | 'regular' | 'locked';
+type PrivacyScope = 'allowed' | 'blocked';
+
+const ADMIN_PREVIEW_TABS: ReadonlyArray<{
+  id: AdminPreviewTab;
+  label: string;
+  caption: string;
+}> = [
+  { id: 'rbac', label: 'RBAC Gate', caption: 'Live auth & lockout' },
+  { id: 'costs', label: 'Cost Thresholds', caption: 'Free-tier estimator' },
+  { id: 'privacy', label: 'Privacy Boundary', caption: 'Zero file exposure' },
+];
+
+const RBAC_SCENARIOS: Record<
+  RbacActor,
+  {
+    label: string;
+    tokenState: string;
+    httpStatus: string;
+    tone: 'emerald' | 'rose' | 'amber';
+    outcome: string;
+    detail: string;
+    steps: ReadonlyArray<{ name: string; pass: boolean }>;
+  }
+> = {
+  admin: {
+    label: 'Authorized Admin',
+    tokenState: 'RS256 verified · email_verified=true · ADMIN_EMAILS match',
+    httpStatus: '200 VERIFIED',
+    tone: 'emerald',
+    outcome: 'Admin Console dynamically mounted',
+    detail: 'Server grants /api/admin/* access with Cache-Control: private, no-store.',
+    steps: [
+      { name: 'IP Pre-Auth Limit', pass: true },
+      { name: 'Token Revocation Check', pass: true },
+      { name: 'Server Allowlist / Claim', pass: true },
+      { name: 'Dynamic Console Load', pass: true },
+    ],
+  },
+  regular: {
+    label: 'Unauthorized User',
+    tokenState: 'Valid Google token · NOT in server ADMIN_EMAILS allowlist',
+    httpStatus: '403 FORBIDDEN',
+    tone: 'rose',
+    outcome: 'Rejected & immediately signed out of /admin',
+    detail: 'Audit warning logged · AdminConsole JS chunk never downloaded.',
+    steps: [
+      { name: 'IP Pre-Auth Limit', pass: true },
+      { name: 'Token Revocation Check', pass: true },
+      { name: 'Server Allowlist / Claim', pass: false },
+      { name: 'Dynamic Console Load', pass: false },
+    ],
+  },
+  locked: {
+    label: '11th Denied Probe',
+    tokenState: 'Repeated unauthorized admin probes within 15-minute window',
+    httpStatus: '429 LOCKED (15m)',
+    tone: 'amber',
+    outcome: 'Upstash Redis distributed lockout enforced',
+    detail: 'Blocked for 900 seconds across all serverless regions with Retry-After.',
+    steps: [
+      { name: 'IP Pre-Auth Limit', pass: true },
+      { name: 'Token Revocation Check', pass: true },
+      { name: '10/15m Abuse Guard', pass: false },
+      { name: 'Dynamic Console Load', pass: false },
+    ],
+  },
+};
+
+const ADMIN_SECURITY_PILLS: ReadonlyArray<{
+  label: string;
+  detail: string;
+  icon: typeof ShieldCheck;
+}> = [
+  { label: 'Single-Admin Allowlist', detail: 'Server env Secret', icon: KeyRound },
+  { label: 'Auto Sign-Out on 403', detail: 'Zero lingering sessions', icon: Ban },
+  { label: '15-Min Redis Lockout', detail: '10 denied attempts', icon: ShieldAlert },
+  { label: 'Zero-File Privacy', detail: 'Aggregates only', icon: EyeOff },
+];
 
 export function AdminPortalPage() {
   const configured = isFirebaseConfigured();
@@ -70,8 +158,42 @@ export function AdminPortalPage() {
   const [roleError, setRoleError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [signInError, setSignInError] = useState<string | null>(null);
+
+  // Interactive landing simulator state (strictly static specs — zero real data before auth)
+  const [previewTab, setPreviewTab] = useState<AdminPreviewTab>('rbac');
+  const [rbacActor, setRbacActor] = useState<RbacActor>('regular');
+  const [simStorageGb, setSimStorageGb] = useState(25);
+  const [privacyScope, setPrivacyScope] = useState<PrivacyScope>('blocked');
+
   // Tracks explicit sign-in attempts initiated on /admin so unauthorized accounts are immediately signed out
   const adminSignInAttemptRef = useRef(false);
+
+  // Cursor-tracking emerald spotlight via ref + rAF (zero React re-renders on pointermove)
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const rafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const handlePointerMove = (e: PointerEvent) => {
+      if (rafRef.current !== null) return;
+      const { clientX, clientY } = e;
+      rafRef.current = window.requestAnimationFrame(() => {
+        el.style.setProperty('--spot-x', `${clientX}px`);
+        el.style.setProperty('--spot-y', `${clientY}px`);
+        rafRef.current = null;
+      });
+    };
+
+    window.addEventListener('pointermove', handlePointerMove, { passive: true });
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!configured) return;
@@ -182,83 +304,439 @@ export function AdminPortalPage() {
 
   if (!authReady || (user && roleState === 'checking')) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#06080f] text-sm text-slate-400">
+      <div className="flex min-h-screen items-center justify-center bg-[#04080c] text-sm text-slate-400">
         {user ? 'Verifying administrator privileges…' : 'Loading Admin Portal…'}
       </div>
     );
   }
 
-  // Signed out -> Dedicated Admin Google Sign-In Gate
+  // Signed out -> Interactive Emerald-Obsidian Admin Command Landing Page
   if (!user) {
+    const scenario = RBAC_SCENARIOS[rbacActor];
+    const simBillableGb = Math.max(0, simStorageGb - BILLING_CONSTANTS.R2_FREE_STORAGE_GB);
+    const simR2Monthly = simBillableGb * BILLING_CONSTANTS.R2_STORAGE_RATE_PER_GB;
+
     return (
-      <div className="relative flex min-h-screen flex-col items-center justify-center overflow-hidden bg-[#06080f] px-6 py-12 text-slate-100">
-        <div
-          className="pointer-events-none absolute inset-0"
-          style={{
-            background:
-              'radial-gradient(640px circle at 50% 30%, rgba(16, 185, 129, 0.12), rgba(99, 102, 241, 0.08) 45%, transparent 75%)',
-          }}
-        />
-        <div className="relative z-10 w-full max-w-md rounded-3xl border border-white/15 bg-slate-950/80 p-8 shadow-[0_24px_80px_rgba(0,0,0,0.75)] backdrop-blur-2xl">
-          <div className="flex items-center justify-between">
-            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-emerald-400/30 bg-emerald-500/15 text-emerald-300">
-              <Shield className="h-5 w-5" />
+      <div
+        ref={containerRef}
+        style={
+          {
+            '--spot-x': '50vw',
+            '--spot-y': '36vh',
+          } as React.CSSProperties
+        }
+        className="relative isolate flex min-h-screen flex-col overflow-hidden bg-[#04080c] text-slate-100"
+      >
+        {/* Full-bleed self-hosted cover artwork graded in emerald-obsidian (img-src 'self') */}
+        <div className="pointer-events-none fixed inset-0 -z-20 overflow-hidden">
+          <Image
+            src="/images/vault-cover.jpg"
+            alt=""
+            fill
+            priority
+            sizes="100vw"
+            quality={90}
+            className="vault-cover-motion object-cover object-center opacity-60 saturate-75"
+          />
+          <div className="absolute inset-0 bg-gradient-to-b from-[#04080c]/80 via-[#061217]/55 to-[#04080c]/95" />
+          <div className="absolute inset-0 bg-gradient-to-r from-[#04080c]/90 via-emerald-950/20 to-[#04080c]/88" />
+          <div className="vault-grid-pattern absolute inset-0 opacity-60" />
+          {/* Interactive cursor-tracking emerald/teal spotlight */}
+          <div
+            className="absolute inset-0 transition-opacity duration-500"
+            style={{
+              background:
+                'radial-gradient(580px circle at var(--spot-x) var(--spot-y), rgba(16, 185, 129, 0.16), rgba(56, 189, 248, 0.06) 40%, transparent 72%)',
+            }}
+          />
+        </div>
+
+        {/* Top Header */}
+        <header className="relative z-10 mx-auto flex w-full max-w-7xl items-center justify-between px-6 py-5 sm:px-8">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-emerald-400/30 bg-emerald-500/15 text-emerald-300 shadow-[0_0_24px_rgba(16,185,129,0.28)] backdrop-blur-md">
+              <Shield className="h-4 w-4" />
             </div>
-            <span className="rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-1 font-mono text-[11px] text-emerald-300">
-              /admin · Restricted
-            </span>
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="text-base font-semibold tracking-tight text-white">
+                  MediaVault Admin
+                </span>
+                <span className="hidden rounded-full border border-emerald-400/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-300 sm:inline-flex sm:items-center sm:gap-1">
+                  <span className="vault-status-pulse h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                  /admin · noindex
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400">
+                Operations, User Quotas &amp; Developer Billing Portal
+              </p>
+            </div>
           </div>
 
-          <h1 className="mt-6 text-2xl font-semibold tracking-tight text-white">
-            MediaVault Admin Portal
-          </h1>
-          <p className="mt-2 text-sm leading-relaxed text-slate-400">
-            Authorized system administrators only. Unauthorized Google accounts are automatically
-            rejected and signed out by server-side RBAC.
-          </p>
-
-          {!configured ? (
-            <div className="mt-6 rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs text-amber-200">
-              Firebase Auth is not configured in <code>.env.local</code>.
-            </div>
-          ) : (
-            <div className="mt-7 space-y-3">
+          <div className="flex items-center gap-3">
+            <Link
+              href="/"
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-1.5 text-xs font-medium text-slate-300 backdrop-blur-md transition hover:border-white/20 hover:bg-white/10 hover:text-white"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              User Vault (/)
+            </Link>
+            {configured ? (
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => void handleAdminGoogleSignIn()}
-                className="group flex w-full items-center justify-center gap-3 rounded-xl bg-white px-5 py-3.5 text-sm font-semibold text-slate-950 transition hover:bg-slate-100 disabled:opacity-60"
+                className="hidden items-center gap-2 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-4 py-1.5 text-xs font-medium text-emerald-200 backdrop-blur-md transition hover:bg-emerald-500/25 active:scale-[0.98] disabled:opacity-50 sm:inline-flex"
               >
-                {GOOGLE_MARK}
-                <span>{busy ? 'Verifying Admin Account…' : 'Sign in with Admin Google Account'}</span>
-                <ArrowRight className="h-4 w-4 text-slate-500 transition-transform group-hover:translate-x-0.5 group-hover:text-slate-950" />
+                <span>Admin Sign-In</span>
+                <ArrowRight className="h-3.5 w-3.5" />
               </button>
-
-              {signInError ? (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-rose-500/40 bg-rose-500/15 px-3.5 py-3 text-xs leading-relaxed text-rose-200"
-                >
-                  {signInError}
-                </div>
-              ) : null}
-            </div>
-          )}
-
-          <div className="mt-6 flex items-center justify-between border-t border-white/10 pt-5 text-xs">
-            <Link
-              href="/"
-              className="inline-flex items-center gap-1.5 text-slate-400 transition hover:text-white"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" />
-              Back to User Vault
-            </Link>
-            <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
-              <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-              Server RBAC + Lockout
-            </span>
+            ) : null}
           </div>
-        </div>
+        </header>
+
+        {/* Main Split Interactive Hero */}
+        <main className="relative z-10 mx-auto flex w-full max-w-7xl flex-1 items-center px-6 py-8 sm:px-8 lg:py-12">
+          <div className="grid w-full items-center gap-10 lg:grid-cols-12 lg:gap-12">
+            {/* Left Column: Command-Center Headline + Interactive 3-Tab Governance Explorer */}
+            <section className="space-y-7 lg:col-span-7">
+              <div className="space-y-4">
+                <div className="inline-flex items-center gap-2 rounded-full border border-emerald-400/25 bg-emerald-500/10 px-3.5 py-1.5 text-xs font-medium text-emerald-200 backdrop-blur-md">
+                  <Sparkles className="h-3.5 w-3.5 text-emerald-300" />
+                  <span>Restricted Operations Surface · Server-Verified RBAC</span>
+                </div>
+
+                <h1 className="max-w-2xl text-4xl font-semibold leading-[1.08] tracking-tight text-white sm:text-5xl lg:text-[3.4rem]">
+                  Control quotas &amp; costs,{' '}
+                  <span className="bg-gradient-to-r from-emerald-300 via-teal-200 to-sky-200 bg-clip-text text-transparent">
+                    never user privacy.
+                  </span>
+                </h1>
+
+                <p className="max-w-xl text-sm leading-relaxed text-slate-300/90 sm:text-base">
+                  Monitor free-tier limits across Cloudflare R2, Neon, Firebase, Upstash, and
+                  Vercel, adjust per-user storage caps, and revoke abusive accounts—while private
+                  media stays mathematically off-limits.
+                </p>
+              </div>
+
+              {/* Interactive Admin Architecture Simulator Card */}
+              <div className="rounded-2xl border border-white/10 bg-slate-950/65 p-4 shadow-[0_20px_70px_rgba(0,0,0,0.58)] backdrop-blur-xl sm:p-5">
+                <div
+                  role="tablist"
+                  aria-label="Interactive admin security and billing explorer"
+                  className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+                >
+                  {ADMIN_PREVIEW_TABS.map((t) => {
+                    const selected = previewTab === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        role="tab"
+                        type="button"
+                        aria-selected={selected}
+                        onClick={() => setPreviewTab(t.id)}
+                        className={`group rounded-xl border px-3.5 py-2.5 text-left transition ${
+                          selected
+                            ? 'border-emerald-400/45 bg-emerald-500/15 text-white shadow-[0_0_24px_rgba(16,185,129,0.18)]'
+                            : 'border-white/5 bg-white/[0.02] text-slate-400 hover:border-white/15 hover:bg-white/[0.05] hover:text-slate-200'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold">{t.label}</div>
+                        <div className="mt-0.5 text-[11px] text-slate-400 group-hover:text-slate-300">
+                          {t.caption}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="mt-4 rounded-xl border border-white/[0.07] bg-[#060b10]/90 p-4">
+                  {previewTab === 'rbac' ? (
+                    <div className="space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                          Simulate /api/admin/verify gate
+                        </span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {(
+                            [
+                              { id: 'regular', label: 'Unauthorized User' },
+                              { id: 'locked', label: '11th Probe (Lockout)' },
+                              { id: 'admin', label: 'Authorized Admin' },
+                            ] as const
+                          ).map((item) => (
+                            <button
+                              key={item.id}
+                              type="button"
+                              onClick={() => setRbacActor(item.id)}
+                              className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                                rbacActor === item.id
+                                  ? item.id === 'regular'
+                                    ? 'bg-rose-500 text-white'
+                                    : item.id === 'locked'
+                                      ? 'bg-amber-400 text-slate-950'
+                                      : 'bg-emerald-400 text-slate-950'
+                                  : 'border border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10'
+                              }`}
+                            >
+                              {item.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-white/10 bg-black/40 p-3.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5 font-mono text-xs">
+                          <span className="text-slate-300">{scenario.tokenState}</span>
+                          <span
+                            className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                              scenario.tone === 'emerald'
+                                ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40'
+                                : scenario.tone === 'amber'
+                                  ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-500/40'
+                                  : 'bg-rose-500/20 text-rose-300 ring-1 ring-rose-500/40'
+                            }`}
+                          >
+                            {scenario.httpStatus}
+                          </span>
+                        </div>
+
+                        <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                          {scenario.steps.map((step) => (
+                            <div
+                              key={step.name}
+                              className={`rounded-lg border px-2.5 py-2 text-[11px] ${
+                                step.pass
+                                  ? 'border-emerald-500/25 bg-emerald-500/[0.07] text-emerald-200'
+                                  : 'border-rose-500/30 bg-rose-500/[0.08] text-rose-200'
+                              }`}
+                            >
+                              <div className="flex items-center gap-1 font-medium">
+                                {step.pass ? (
+                                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                                ) : (
+                                  <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+                                )}
+                                <span className="truncate">{step.name}</span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        <div className="mt-3 border-t border-white/10 pt-2.5 text-xs">
+                          <p className="font-medium text-white">{scenario.outcome}</p>
+                          <p className="mt-0.5 text-slate-400">{scenario.detail}</p>
+                        </div>
+                      </div>
+                    </div>
+                  ) : previewTab === 'costs' ? (
+                    <div className="space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                          Interactive R2 free-tier estimator
+                        </span>
+                        <span className="inline-flex items-center gap-1 rounded-md border border-emerald-400/30 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-xs font-semibold text-emerald-300">
+                          <DollarSign className="h-3 w-3" />
+                          {simR2Monthly.toFixed(2)} / mo
+                        </span>
+                      </div>
+
+                      <div className="space-y-2 rounded-lg border border-white/10 bg-black/40 p-3.5">
+                        <div className="flex justify-between text-xs">
+                          <label htmlFor="admin-landing-gb" className="text-slate-300">
+                            Simulated Total R2 Storage
+                          </label>
+                          <span className="font-mono font-semibold text-white">
+                            {simStorageGb} GB ({simBillableGb} GB billable &gt;10 GB free)
+                          </span>
+                        </div>
+                        <input
+                          id="admin-landing-gb"
+                          type="range"
+                          min={1}
+                          max={200}
+                          step={1}
+                          value={simStorageGb}
+                          onChange={(e) => setSimStorageGb(Number(e.target.value))}
+                          className="w-full accent-emerald-400"
+                        />
+                        <div className="grid grid-cols-3 gap-2 pt-2 font-mono text-[11px]">
+                          <div className="rounded-lg border border-white/10 bg-white/[0.03] p-2">
+                            <span className="text-slate-500">Neon DB</span>
+                            <p className="mt-0.5 text-slate-200">512 MB Free</p>
+                          </div>
+                          <div className="rounded-lg border border-white/10 bg-white/[0.03] p-2">
+                            <span className="text-slate-500">Firebase SSO</span>
+                            <p className="mt-0.5 text-slate-200">50K MAU Free</p>
+                          </div>
+                          <div className="rounded-lg border border-white/10 bg-white/[0.03] p-2">
+                            <span className="text-slate-500">R2 Egress</span>
+                            <p className="mt-0.5 text-emerald-300">$0.00 Forever</p>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                          Inspect admin data boundary
+                        </span>
+                        <div className="flex gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setPrivacyScope('blocked')}
+                            className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                              privacyScope === 'blocked'
+                                ? 'bg-rose-500 text-white'
+                                : 'border border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10'
+                            }`}
+                          >
+                            Strictly Blocked
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPrivacyScope('allowed')}
+                            className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                              privacyScope === 'allowed'
+                                ? 'bg-emerald-400 text-slate-950'
+                                : 'border border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10'
+                            }`}
+                          >
+                            Permitted Aggregates
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid gap-2 rounded-lg border border-white/10 bg-black/40 p-3.5 font-mono text-[11px] sm:grid-cols-2">
+                        {privacyScope === 'blocked' ? (
+                          <>
+                            <div className="rounded-lg border border-rose-500/25 bg-rose-500/[0.07] p-2.5 text-rose-200">
+                              ✗ media_items.original_name
+                            </div>
+                            <div className="rounded-lg border border-rose-500/25 bg-rose-500/[0.07] p-2.5 text-rose-200">
+                              ✗ media_items.r2_key / thumb_r2_key
+                            </div>
+                            <div className="rounded-lg border border-rose-500/25 bg-rose-500/[0.07] p-2.5 text-rose-200">
+                              ✗ Presigned GET preview / download URLs
+                            </div>
+                            <div className="rounded-lg border border-rose-500/25 bg-rose-500/[0.07] p-2.5 text-rose-200">
+                              ✗ Any user&apos;s photos, videos, or PDFs
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.07] p-2.5 text-emerald-200">
+                              ✓ Aggregate SUM(file_size) &amp; COUNT(*)
+                            </div>
+                            <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.07] p-2.5 text-emerald-200">
+                              ✓ Live pg_database_size() &amp; billing status
+                            </div>
+                            <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.07] p-2.5 text-emerald-200">
+                              ✓ Edit user_quotas.quota_bytes (10MB–10TB)
+                            </div>
+                            <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.07] p-2.5 text-emerald-200">
+                              ✓ Ban account &amp; revoke refresh tokens
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </section>
+
+            {/* Right Column: Frosted-Glass Restricted Admin Sign-In Card */}
+            <section className="lg:col-span-5">
+              <div className="relative overflow-hidden rounded-3xl border border-emerald-400/20 bg-slate-950/70 p-7 shadow-[0_28px_90px_rgba(0,0,0,0.78)] backdrop-blur-2xl sm:p-8">
+                <div className="pointer-events-none absolute inset-x-8 top-0 h-px bg-gradient-to-r from-transparent via-emerald-400/75 to-transparent" />
+
+                <div className="flex items-center justify-between">
+                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-emerald-400/30 bg-gradient-to-br from-emerald-500/25 to-teal-500/10 text-emerald-300 shadow-[0_0_32px_rgba(16,185,129,0.28)]">
+                    <Shield className="h-5 w-5" />
+                  </div>
+                  <span className="rounded-full border border-emerald-400/25 bg-emerald-500/10 px-3 py-1 font-mono text-[11px] text-emerald-300">
+                    Authorized Admin Only
+                  </span>
+                </div>
+
+                <div className="mt-6 space-y-2">
+                  <h2 className="text-2xl font-semibold tracking-tight text-white">
+                    Authenticate Administrator
+                  </h2>
+                  <p className="text-sm leading-relaxed text-slate-400">
+                    Sign in with your authorized administrator Google account. All other accounts
+                    are rejected by server-side RBAC and signed out automatically.
+                  </p>
+                </div>
+
+                {!configured ? (
+                  <div className="mt-6 rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs text-amber-200">
+                    Firebase Auth is not configured in <code>.env.local</code>.
+                  </div>
+                ) : (
+                  <div className="mt-7 space-y-4">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleAdminGoogleSignIn()}
+                      className="group relative flex w-full items-center justify-center gap-3 rounded-xl bg-white px-5 py-3.5 text-sm font-semibold text-slate-950 shadow-[0_12px_36px_rgba(255,255,255,0.14)] transition hover:bg-slate-100 hover:shadow-[0_14px_42px_rgba(16,185,129,0.28)] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
+                    >
+                      {busy ? (
+                        <span className="h-4 w-4 animate-spin rounded-full border-2 border-slate-400 border-t-slate-950" />
+                      ) : (
+                        GOOGLE_MARK
+                      )}
+                      <span>
+                        {busy ? 'Verifying Admin Account…' : 'Sign in with Admin Google Account'}
+                      </span>
+                      {!busy ? (
+                        <ArrowRight className="h-4 w-4 text-slate-500 transition-transform group-hover:translate-x-0.5 group-hover:text-slate-950" />
+                      ) : null}
+                    </button>
+
+                    {signInError ? (
+                      <div
+                        role="alert"
+                        className="rounded-xl border border-rose-500/40 bg-rose-500/15 px-3.5 py-3 text-xs leading-relaxed text-rose-200"
+                      >
+                        {signInError}
+                      </div>
+                    ) : null}
+
+                    <p className="text-center text-[11px] text-slate-400">
+                      Account chooser forced · Every denied attempt is logged &amp; rate-limited
+                    </p>
+                  </div>
+                )}
+
+                <div className="mt-7 grid grid-cols-2 gap-2.5 border-t border-white/10 pt-6">
+                  {ADMIN_SECURITY_PILLS.map(({ label, detail, icon: Icon }) => (
+                    <div
+                      key={label}
+                      className="rounded-xl border border-white/[0.07] bg-white/[0.03] p-3 transition hover:border-emerald-400/30 hover:bg-white/[0.05]"
+                    >
+                      <Icon className="h-4 w-4 text-emerald-300" />
+                      <p className="mt-2 text-xs font-medium text-slate-200">{label}</p>
+                      <p className="mt-0.5 font-mono text-[10px] text-slate-400">{detail}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </section>
+          </div>
+        </main>
+
+        {/* Subtle Footer */}
+        <footer className="relative z-10 mx-auto flex w-full max-w-7xl flex-wrap items-center justify-between gap-3 px-6 py-5 text-[11px] text-slate-500 sm:px-8">
+          <span>MediaVault Operations Portal · Protected by system-security-master</span>
+          <span className="flex items-center gap-1.5 text-slate-400">
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+            noindex · private, no-store · Dynamic Bundle Isolation
+          </span>
+        </footer>
       </div>
     );
   }
@@ -266,8 +744,20 @@ export function AdminPortalPage() {
   // Signed in from / as a regular user who navigated to /admin -> Strict 403 Access Denied screen
   if (roleState !== 'admin') {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#06080f] px-6 py-12 text-slate-100">
-        <div className="w-full max-w-md rounded-3xl border border-rose-500/30 bg-slate-950/90 p-8 shadow-2xl">
+      <div className="relative isolate flex min-h-screen items-center justify-center overflow-hidden bg-[#04080c] px-6 py-12 text-slate-100">
+        <div className="pointer-events-none fixed inset-0 -z-10">
+          <Image
+            src="/images/vault-cover.jpg"
+            alt=""
+            fill
+            sizes="100vw"
+            quality={85}
+            className="object-cover object-center opacity-35"
+          />
+          <div className="absolute inset-0 bg-[#04080c]/85" />
+        </div>
+
+        <div className="relative z-10 w-full max-w-md rounded-3xl border border-rose-500/35 bg-slate-950/85 p-8 shadow-2xl backdrop-blur-2xl">
           <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-rose-500/35 bg-rose-500/15 text-rose-400">
             <ShieldAlert className="h-6 w-6" />
           </div>
