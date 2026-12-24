@@ -1,0 +1,166 @@
+'use client';
+
+import type { User } from 'firebase/auth';
+import type { PublicMediaItem } from './media-handlers';
+import type { QuotaSummary } from './media-repo';
+import type { MediaAction } from './validation';
+
+async function authHeaders(user: User, json = false): Promise<HeadersInit> {
+  const token = await user.getIdToken();
+  return {
+    Authorization: `Bearer ${token}`,
+    ...(json ? { 'Content-Type': 'application/json' } : {}),
+  };
+}
+
+async function parseApiResponse<T>(res: Response): Promise<T> {
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg =
+      (data as { error?: { message?: string } })?.error?.message ??
+      `Request failed (${res.status})`;
+    throw new Error(msg);
+  }
+  return data as T;
+}
+
+export async function requestUploadUrl(
+  user: User,
+  payload: {
+    fileName: string;
+    mimeType: string;
+    fileSize: number;
+    width?: number;
+    height?: number;
+    durationMs?: number;
+    thumbSize?: number;
+  }
+): Promise<{
+  mediaId: string;
+  uploadUrl: string;
+  thumbUploadUrl: string | null;
+  expiresInSeconds: number;
+}> {
+  const res = await fetch('/api/media/upload-url', {
+    method: 'POST',
+    headers: await authHeaders(user, true),
+    body: JSON.stringify(payload),
+  });
+  return parseApiResponse(res);
+}
+
+export async function completeUpload(
+  user: User,
+  payload: { mediaId: string; uploadedThumb?: boolean }
+): Promise<{ item: PublicMediaItem }> {
+  const res = await fetch('/api/media/complete', {
+    method: 'POST',
+    headers: await authHeaders(user, true),
+    body: JSON.stringify(payload),
+  });
+  return parseApiResponse(res);
+}
+
+export async function listMedia(
+  user: User,
+  params: {
+    status: 'active' | 'archived' | 'deleted';
+    category?: 'image' | 'video' | 'file';
+    sort: 'newest' | 'largest';
+    cursor?: string | null;
+    limit?: number;
+  }
+): Promise<{ items: PublicMediaItem[]; nextCursor: string | null }> {
+  const qs = new URLSearchParams();
+  qs.set('status', params.status);
+  qs.set('sort', params.sort);
+  if (params.category) qs.set('category', params.category);
+  if (params.cursor) qs.set('cursor', params.cursor);
+  if (params.limit) qs.set('limit', String(params.limit));
+
+  const res = await fetch(`/api/media?${qs.toString()}`, {
+    method: 'GET',
+    headers: await authHeaders(user),
+  });
+  return parseApiResponse(res);
+}
+
+export async function getMediaAccessUrl(
+  user: User,
+  mediaId: string,
+  download = false
+): Promise<{
+  url: string;
+  expiresInSeconds: number;
+  disposition: 'inline' | 'attachment';
+  mimeType: string;
+}> {
+  const suffix = download ? '?download=1' : '';
+  const res = await fetch(`/api/media/${encodeURIComponent(mediaId)}/url${suffix}`, {
+    method: 'GET',
+    headers: await authHeaders(user),
+  });
+  return parseApiResponse(res);
+}
+
+export async function mutateMediaItem(
+  user: User,
+  mediaId: string,
+  action: MediaAction
+): Promise<{ action: MediaAction; updatedCount: number; item: PublicMediaItem | null }> {
+  const res = await fetch(`/api/media/${encodeURIComponent(mediaId)}`, {
+    method: 'PATCH',
+    headers: await authHeaders(user, true),
+    body: JSON.stringify({ action }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function mutateMediaBatch(
+  user: User,
+  ids: string[],
+  action: MediaAction
+): Promise<{ action: MediaAction; updatedCount: number; items: PublicMediaItem[] }> {
+  const res = await fetch('/api/media/batch', {
+    method: 'PATCH',
+    headers: await authHeaders(user, true),
+    body: JSON.stringify({ ids, action }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function fetchQuotaSummary(user: User): Promise<QuotaSummary> {
+  const res = await fetch('/api/media/quota', {
+    method: 'GET',
+    headers: await authHeaders(user),
+  });
+  return parseApiResponse(res);
+}
+
+export function uploadDirectToR2(
+  presignedUrl: string,
+  file: Blob,
+  contentType: string,
+  onProgress?: (pct: number) => void
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', presignedUrl, true);
+    xhr.setRequestHeader('Content-Type', contentType);
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && onProgress) {
+        onProgress(Math.round((ev.loaded / ev.total) * 100));
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress?.(100);
+        resolve();
+      } else {
+        reject(new Error(`Direct R2 upload failed (HTTP ${xhr.status})`));
+      }
+    };
+    xhr.onerror = () => reject(new Error('Network error during direct R2 upload'));
+    xhr.send(file);
+  });
+}

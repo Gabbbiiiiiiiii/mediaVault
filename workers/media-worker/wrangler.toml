@@ -1,0 +1,19 @@
+name = "mediavault-worker"
+main = "src/index.ts"
+compatibility_date = "2025-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Bind your private Cloudflare R2 bucket
+[[r2_buckets]]
+binding = "MEDIA_BUCKET"
+bucket_name = "mediavault-private"
+
+# Daily at 03:00 UTC:
+# 1. Hard-delete Trash items older than 30 days from R2 + Neon PostgreSQL
+# 2. Sweep abandoned pending uploads older than 24 hours and refund reserved quota
+[triggers]
+crons = ["0 3 * * *"]
+
+# Configure secrets securely via Wrangler (NEVER commit secrets here):
+#   wrangler secret put DATABASE_URL
+#   wrangler secret put WORKER_SHARED_SECRET

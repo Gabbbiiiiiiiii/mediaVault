@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+workers/media-worker/node_modules/
+
+# Next.js build output
+.next/
+out/
+
+# Environment & secret material
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+*service-account*.json
+
+# Cloudflare Wrangler
+.wrangler/
+.dev.vars
+
+# Misc
+.DS_Store
+Thumbs.db
+*.tsbuildinfo
+next-env.d.ts
+coverage/
