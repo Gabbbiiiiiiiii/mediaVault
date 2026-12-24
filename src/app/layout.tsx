@@ -1,9 +1,25 @@
 import type { Metadata } from 'next';
+import { JetBrains_Mono, Plus_Jakarta_Sans } from 'next/font/google';
 import './globals.css';
+
+const plusJakarta = Plus_Jakarta_Sans({
+  subsets: ['latin'],
+  weight: ['400', '500', '600', '700'],
+  variable: '--font-plus-jakarta',
+  display: 'swap',
+});
+
+const jetbrainsMono = JetBrains_Mono({
+  subsets: ['latin'],
+  weight: ['400', '500'],
+  variable: '--font-jetbrains-mono',
+  display: 'swap',
+});
 
 export const metadata: Metadata = {
   title: 'MediaVault — Private Cloud Media Storage',
-  description: 'Encrypted-in-transit, strictly private vault for millions of images, videos, and files.',
+  description:
+    'Encrypted-in-transit, strictly private vault for millions of images, videos, and files.',
 };
 
 export default function RootLayout({
@@ -12,8 +28,8 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className="dark">
-      <body className="min-h-screen bg-[#090b10] text-slate-100 antialiased">
+    <html lang="en" className={`dark ${plusJakarta.variable} ${jetbrainsMono.variable}`}>
+      <body className="min-h-screen bg-[#06080f] font-sans text-slate-100 antialiased selection:bg-indigo-500/30 selection:text-indigo-100">
         {children}
       </body>
     </html>
