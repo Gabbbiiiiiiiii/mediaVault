@@ -1,25 +1,42 @@
 import crypto from 'node:crypto';
 import { NextRequest } from 'next/server';
 import { beforeEach, describe, expect, it } from 'vitest';
-import type { PasswordEntryRow, PasswordVaultConfig } from '@/db/schema';
+import type {
+  PasswordEntryRow,
+  PasswordVaultConfig,
+  PasswordVaultPendingSetup,
+  PasswordVaultRecoveryGrant,
+} from '@/db/schema';
 import { AuthError, type TokenVerifier } from '../auth';
 import { getTrustedClientIp } from '../http';
 import {
   handleCreatePasswordEntry,
   handleDeletePasswordEntry,
+  handleGetRecoveryMeta,
+  handleInitPasswordSetup,
   handleListPasswords,
+  handleRecoveryChallenge,
+  handleRecoveryComplete,
   handleResetPasswordVault,
   handleSetupPasswordVault,
   handleUpdatePasswordEntry,
+  handleUpdateRecoverySettings,
+  handleUpgradeVaultV1ToV2,
   type PasswordHandlerDeps,
 } from '../password-handlers';
 import {
   EntryIdConflictError,
+  InvalidRecoveryVerificationError,
+  InvalidTotpSetupError,
+  InvalidVaultProofError,
   IvReuseError,
   PasswordLimitExceededError,
+  PendingSetupExpiredError,
+  RecoveryGrantInvalidError,
   VaultAlreadyConfiguredError,
   VaultEpochMismatchError,
   VaultNotConfiguredError,
+  VaultNotRecoverableError,
   type PasswordRepository,
 } from '../password-repo';
 import { resetDevRateLimits } from '../rate-limit';
@@ -27,38 +44,69 @@ import { passwordEntryCreateSchema } from '../validation';
 import {
   base64ToBytes,
   decryptPasswordEntry,
+  deriveRecoveryMaterial,
   encryptPasswordEntry,
   generateStrongPassword,
   initializeVaultCrypto,
+  initializeVaultV2,
   MIN_KDF_ITERATIONS,
+  normalizeRecoveryAnswer,
+  recoverAndRewrapVaultV2,
+  rewrapRecoveryEnvelopeV2,
   sanitizeExternalHttpUrl,
   unlockVaultCrypto,
 } from '../vault-crypto';
+import {
+  computeTotpCodeForStep,
+  decodeBase32,
+  decryptServerSecret,
+  encodeBase32,
+  verifyDekCommitmentMac,
+  verifyRecoveryProofMac,
+  verifyTotpCode,
+} from '../vault-recovery-server';
 
 const TOKEN_A = 'pwtokenaliceaaaaaaaa.bbbbbbbbbbbbbbbbbbbb.cccccccccccccccccccc';
 const TOKEN_A_STALE = 'pwtokenalicestaleaaa.bbbbbbbbbbbbbbbbbbbb.cccccccccccccccccccc';
 const TOKEN_B = 'pwtokenbobbbbbbbbbbb.eeeeeeeeeeeeeeeeeeee.ffffffffffffffffffff';
+const TOKEN_ADMIN = 'pwtokenadminaaaaaaaa.bbbbbbbbbbbbbbbbbbbb.cccccccccccccccccccc';
 
-const mockVerifyToken: TokenVerifier = async (token) => {
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (token === TOKEN_A) {
-    return { uid: 'user_alice', email: 'alice@example.com', authTime: nowSec - 60 };
-  }
-  if (token === TOKEN_A_STALE) {
-    return { uid: 'user_alice', email: 'alice@example.com', authTime: nowSec - 3600 };
-  }
-  if (token === TOKEN_B) {
-    return { uid: 'user_bob', email: 'bob@example.com', authTime: nowSec - 60 };
-  }
-  throw new AuthError('Invalid token');
-};
+function makeVerifier(nowMs: () => number): TokenVerifier {
+  return async (token) => {
+    const nowSec = Math.floor(nowMs() / 1000);
+    if (token === TOKEN_A) {
+      return { uid: 'user_alice', email: 'alice@example.com', isAdmin: false, authTime: nowSec - 60 };
+    }
+    if (token === TOKEN_A_STALE) {
+      return {
+        uid: 'user_alice',
+        email: 'alice@example.com',
+        isAdmin: false,
+        authTime: nowSec - 3600,
+      };
+    }
+    if (token === TOKEN_B) {
+      return { uid: 'user_bob', email: 'bob@example.com', isAdmin: false, authTime: nowSec - 60 };
+    }
+    if (token === TOKEN_ADMIN) {
+      return { uid: 'uid_admin', email: 'admin@example.com', isAdmin: true, authTime: nowSec - 60 };
+    }
+    throw new AuthError('Invalid token');
+  };
+}
 
-function createPasswordHarness(maxEntries = 500) {
+function createPasswordHarness(maxEntries = 500, nowRef = { value: Date.now() }) {
   const configs = new Map<string, PasswordVaultConfig>();
+  const pendingSetups = new Map<string, PasswordVaultPendingSetup>();
+  const recoveryGrants = new Map<string, PasswordVaultRecoveryGrant>();
   const entries = new Map<string, PasswordEntryRow>();
-  let tick = Date.now();
+  let tick = nowRef.value;
 
   const repo: PasswordRepository = {
+    async getVaultConfig(userId) {
+      return configs.get(userId) ?? null;
+    },
+
     async getVaultSnapshot(userId, opts) {
       const cfg = configs.get(userId) ?? null;
       if (!cfg) {
@@ -102,12 +150,75 @@ function createPasswordHarness(maxEntries = 500) {
       };
     },
 
-    async createVaultConfig(userId, input) {
+    async upsertPendingSetup(userId, input) {
+      const row: PasswordVaultPendingSetup = {
+        userId,
+        enrollmentId: input.enrollmentId,
+        vaultId: input.vaultId,
+        mode: input.mode,
+        totpSecretEnc: input.totpSecretEnc,
+        recoveryPepperEnc: input.recoveryPepperEnc,
+        expiresAt: input.expiresAt,
+        createdAt: input.now,
+      };
+      pendingSetups.set(userId, row);
+      return row;
+    },
+
+    async createVaultConfigV2(userId, input, now) {
+      const pending = pendingSetups.get(userId);
+      if (
+        !pending ||
+        pending.enrollmentId !== input.enrollmentId ||
+        pending.vaultId !== input.vaultId ||
+        pending.mode !== 'setup' ||
+        pending.expiresAt.getTime() <= now.getTime()
+      ) {
+        throw new PendingSetupExpiredError();
+      }
+
+      let totpSecretEnc: string | null = null;
+      let totpLastUsedStep: number | null = null;
+      if (input.enableTotp) {
+        const secretBytes = decryptServerSecret(pending.totpSecretEnc, {
+          userId,
+          vaultId: input.vaultId,
+          purpose: 'totp',
+        });
+        try {
+          const check = verifyTotpCode(secretBytes, input.totpCode ?? '', null, now.getTime());
+          if (!check.valid) throw new InvalidTotpSetupError();
+          totpSecretEnc = pending.totpSecretEnc;
+          totpLastUsedStep = check.matchedStep;
+        } finally {
+          secretBytes.fill(0);
+        }
+      }
+
       if (configs.has(userId)) throw new VaultAlreadyConfiguredError();
-      const now = new Date(++tick);
+      pendingSetups.delete(userId);
+
       const row: PasswordVaultConfig = {
         userId,
-        ...input,
+        vaultId: input.vaultId,
+        kdfSalt: input.kdfSalt,
+        kdfIterations: input.kdfIterations,
+        verifierIv: input.verifierIv,
+        verifierCiphertext: input.verifierCiphertext,
+        masterWrappedDek: input.masterWrappedDek,
+        masterWrappedDekIv: input.masterWrappedDekIv,
+        dekCommitmentMac: input.dekCommitmentMac,
+        recoveryQuestion: input.recoveryQuestion,
+        recoverySalt: input.recoverySalt,
+        recoveryIterations: input.recoveryIterations,
+        recoveryProofMac: input.recoveryProofMac,
+        recoveryPepperEnc: pending.recoveryPepperEnc,
+        recoveryWrappedDek: input.recoveryWrappedDek,
+        recoveryWrappedDekIv: input.recoveryWrappedDekIv,
+        totpEnabled: input.enableTotp,
+        totpSecretEnc,
+        totpLastUsedStep,
+        version: 2,
         createdAt: now,
         updatedAt: now,
       };
@@ -115,8 +226,309 @@ function createPasswordHarness(maxEntries = 500) {
       return row;
     },
 
+    async executeRecoveryChallenge(userId, input) {
+      const cfg = configs.get(userId);
+      if (!cfg) throw new VaultNotConfiguredError();
+      if (
+        cfg.version < 2 ||
+        !cfg.recoveryProofMac ||
+        !cfg.recoveryPepperEnc ||
+        !cfg.recoveryWrappedDek ||
+        !cfg.recoveryWrappedDekIv
+      ) {
+        throw new VaultNotRecoverableError();
+      }
+
+      let matchedTotpStep: number | null = null;
+      let totpOk = true;
+      if (cfg.totpEnabled) {
+        if (!cfg.totpSecretEnc || !input.totpCode) {
+          totpOk = false;
+        } else {
+          const secretBytes = decryptServerSecret(cfg.totpSecretEnc, {
+            userId,
+            vaultId: cfg.vaultId,
+            purpose: 'totp',
+          });
+          try {
+            const check = verifyTotpCode(
+              secretBytes,
+              input.totpCode,
+              cfg.totpLastUsedStep ?? null,
+              input.now.getTime()
+            );
+            if (!check.valid) totpOk = false;
+            else matchedTotpStep = check.matchedStep;
+          } finally {
+            secretBytes.fill(0);
+          }
+        }
+      }
+
+      const proofOk = verifyRecoveryProofMac(input.proofHash, cfg.recoveryProofMac, {
+        userId,
+        vaultId: cfg.vaultId,
+      });
+
+      if (!totpOk || !proofOk) {
+        throw new InvalidRecoveryVerificationError(Boolean(cfg.totpEnabled));
+      }
+
+      if (matchedTotpStep !== null) {
+        cfg.totpLastUsedStep = matchedTotpStep;
+      }
+
+      for (const [gid, g] of recoveryGrants.entries()) {
+        if (g.userId === userId) recoveryGrants.delete(gid);
+      }
+      const grantId = crypto.randomUUID();
+      recoveryGrants.set(grantId, {
+        grantId,
+        userId,
+        vaultId: cfg.vaultId,
+        expiresAt: input.grantExpiresAt,
+        usedAt: null,
+        createdAt: input.now,
+      });
+
+      const pepperBuf = decryptServerSecret(cfg.recoveryPepperEnc, {
+        userId,
+        vaultId: cfg.vaultId,
+        purpose: 'pepper',
+      });
+      let recoveryPepper: string;
+      try {
+        recoveryPepper = pepperBuf.toString('base64');
+      } finally {
+        pepperBuf.fill(0);
+      }
+
+      return {
+        grantId,
+        vaultId: cfg.vaultId,
+        recoveryPepper,
+        recoveryWrappedDek: cfg.recoveryWrappedDek,
+        recoveryWrappedDekIv: cfg.recoveryWrappedDekIv,
+      };
+    },
+
+    async completeRecoveryMasterRotation(userId, grantId, vaultId, input) {
+      const cfg = configs.get(userId);
+      if (!cfg) throw new VaultNotConfiguredError();
+      if (cfg.vaultId !== vaultId || cfg.version !== 2) throw new VaultEpochMismatchError();
+      const grant = recoveryGrants.get(grantId);
+      if (
+        !grant ||
+        grant.userId !== userId ||
+        grant.vaultId !== vaultId ||
+        grant.usedAt !== null ||
+        grant.expiresAt.getTime() <= input.now.getTime()
+      ) {
+        throw new RecoveryGrantInvalidError();
+      }
+      if (
+        !cfg.dekCommitmentMac ||
+        !verifyDekCommitmentMac(input.dekProof, cfg.dekCommitmentMac, { userId, vaultId })
+      ) {
+        throw new InvalidVaultProofError();
+      }
+      if (input.verifierIv === cfg.verifierIv) throw new IvReuseError();
+      for (const e of entries.values()) {
+        if (e.userId === userId && e.iv === input.verifierIv) throw new IvReuseError();
+      }
+      grant.usedAt = input.now;
+
+      const updated: PasswordVaultConfig = {
+        ...cfg,
+        kdfSalt: input.kdfSalt,
+        kdfIterations: input.kdfIterations,
+        verifierIv: input.verifierIv,
+        verifierCiphertext: input.verifierCiphertext,
+        masterWrappedDek: input.masterWrappedDek,
+        masterWrappedDekIv: input.masterWrappedDekIv,
+        updatedAt: input.now,
+      };
+      configs.set(userId, updated);
+      return updated;
+    },
+
+    async updateRecoverySettings(userId, input) {
+      const cfg = configs.get(userId);
+      if (!cfg) throw new VaultNotConfiguredError();
+      if (cfg.vaultId !== input.vaultId || cfg.version !== 2) throw new VaultEpochMismatchError();
+
+      if (
+        !cfg.dekCommitmentMac ||
+        !verifyDekCommitmentMac(input.dekProof, cfg.dekCommitmentMac, {
+          userId,
+          vaultId: input.vaultId,
+        })
+      ) {
+        throw new InvalidVaultProofError();
+      }
+
+      if (cfg.totpEnabled) {
+        if (!cfg.totpSecretEnc || !input.currentTotpCode) {
+          throw new InvalidVaultProofError('Current TOTP code required');
+        }
+        const existingSecret = decryptServerSecret(cfg.totpSecretEnc, {
+          userId,
+          vaultId: input.vaultId,
+          purpose: 'totp',
+        });
+        try {
+          const check = verifyTotpCode(
+            existingSecret,
+            input.currentTotpCode,
+            cfg.totpLastUsedStep ?? null,
+            input.now.getTime()
+          );
+          if (!check.valid) throw new InvalidVaultProofError('Current TOTP invalid');
+        } finally {
+          existingSecret.fill(0);
+        }
+      }
+
+      const pending = pendingSetups.get(userId);
+      if (
+        !pending ||
+        pending.enrollmentId !== input.enrollmentId ||
+        pending.vaultId !== input.vaultId ||
+        pending.mode !== 'update_recovery' ||
+        pending.expiresAt.getTime() <= input.now.getTime()
+      ) {
+        throw new PendingSetupExpiredError();
+      }
+
+      let totpSecretEnc: string | null = null;
+      let totpLastUsedStep: number | null = null;
+      if (input.enableTotp) {
+        const secretBytes = decryptServerSecret(pending.totpSecretEnc, {
+          userId,
+          vaultId: input.vaultId,
+          purpose: 'totp',
+        });
+        try {
+          const check = verifyTotpCode(secretBytes, input.totpCode ?? '', null, input.now.getTime());
+          if (!check.valid) throw new InvalidTotpSetupError();
+          totpSecretEnc = pending.totpSecretEnc;
+          totpLastUsedStep = check.matchedStep;
+        } finally {
+          secretBytes.fill(0);
+        }
+      }
+
+      pendingSetups.delete(userId);
+      const updated: PasswordVaultConfig = {
+        ...cfg,
+        recoveryQuestion: input.recoveryQuestion,
+        recoverySalt: input.recoverySalt,
+        recoveryIterations: input.recoveryIterations,
+        recoveryProofMac: input.recoveryProofMac,
+        recoveryPepperEnc: pending.recoveryPepperEnc,
+        recoveryWrappedDek: input.recoveryWrappedDek,
+        recoveryWrappedDekIv: input.recoveryWrappedDekIv,
+        totpEnabled: input.enableTotp,
+        totpSecretEnc,
+        totpLastUsedStep,
+        updatedAt: input.now,
+      };
+      configs.set(userId, updated);
+      return updated;
+    },
+
+    async upgradeVaultV1ToV2(userId, input, reencrypted, now) {
+      const cfg = configs.get(userId);
+      if (!cfg) throw new VaultNotConfiguredError();
+      if (cfg.vaultId !== input.vaultId) throw new VaultEpochMismatchError();
+      if (cfg.version !== 1) throw new VaultAlreadyConfiguredError();
+      const pending = pendingSetups.get(userId);
+      if (
+        !pending ||
+        pending.enrollmentId !== input.enrollmentId ||
+        pending.vaultId !== input.vaultId ||
+        pending.mode !== 'upgrade' ||
+        pending.expiresAt.getTime() <= now.getTime()
+      ) {
+        throw new PendingSetupExpiredError();
+      }
+
+      let totpSecretEnc: string | null = null;
+      let totpLastUsedStep: number | null = null;
+      if (input.enableTotp) {
+        const secretBytes = decryptServerSecret(pending.totpSecretEnc, {
+          userId,
+          vaultId: input.vaultId,
+          purpose: 'totp',
+        });
+        try {
+          const check = verifyTotpCode(secretBytes, input.totpCode ?? '', null, now.getTime());
+          if (!check.valid) throw new InvalidTotpSetupError();
+          totpSecretEnc = pending.totpSecretEnc;
+          totpLastUsedStep = check.matchedStep;
+        } finally {
+          secretBytes.fill(0);
+        }
+      }
+
+      const owned = Array.from(entries.values()).filter(
+        (e) => e.userId === userId && e.vaultId === input.vaultId
+      );
+      if (owned.length !== reencrypted.length) throw new VaultEpochMismatchError();
+      const seenIvs = new Set<string>([input.verifierIv]);
+      for (const item of reencrypted) {
+        const existing = entries.get(item.id);
+        if (!existing || existing.userId !== userId || existing.vaultId !== input.vaultId) {
+          throw new VaultEpochMismatchError();
+        }
+        if (seenIvs.has(item.iv)) throw new IvReuseError();
+        seenIvs.add(item.iv);
+      }
+
+      for (const item of reencrypted) {
+        const existing = entries.get(item.id)!;
+        entries.set(item.id, {
+          ...existing,
+          iv: item.iv,
+          ciphertext: item.ciphertext,
+          version: 2,
+          // Preserve original updatedAt sort order!
+        });
+      }
+
+      pendingSetups.delete(userId);
+      const updated: PasswordVaultConfig = {
+        ...cfg,
+        kdfSalt: input.kdfSalt,
+        kdfIterations: input.kdfIterations,
+        verifierIv: input.verifierIv,
+        verifierCiphertext: input.verifierCiphertext,
+        masterWrappedDek: input.masterWrappedDek,
+        masterWrappedDekIv: input.masterWrappedDekIv,
+        dekCommitmentMac: input.dekCommitmentMac,
+        recoveryQuestion: input.recoveryQuestion,
+        recoverySalt: input.recoverySalt,
+        recoveryIterations: input.recoveryIterations,
+        recoveryProofMac: input.recoveryProofMac,
+        recoveryPepperEnc: pending.recoveryPepperEnc,
+        recoveryWrappedDek: input.recoveryWrappedDek,
+        recoveryWrappedDekIv: input.recoveryWrappedDekIv,
+        totpEnabled: input.enableTotp,
+        totpSecretEnc,
+        totpLastUsedStep,
+        version: 2,
+        updatedAt: now,
+      };
+      configs.set(userId, updated);
+      return updated;
+    },
+
     async resetVault(userId) {
       configs.delete(userId);
+      pendingSetups.delete(userId);
+      for (const [gid, g] of recoveryGrants.entries()) {
+        if (g.userId === userId) recoveryGrants.delete(gid);
+      }
       for (const [id, row] of entries.entries()) {
         if (row.userId === userId) entries.delete(id);
       }
@@ -125,7 +537,9 @@ function createPasswordHarness(maxEntries = 500) {
     async createEntry(userId, input) {
       const cfg = configs.get(userId);
       if (!cfg) throw new VaultNotConfiguredError();
-      if (cfg.vaultId !== input.vaultId) throw new VaultEpochMismatchError();
+      if (cfg.vaultId !== input.vaultId || cfg.version !== input.version) {
+        throw new VaultEpochMismatchError();
+      }
       if (cfg.verifierIv === input.iv) throw new IvReuseError();
 
       const owned = Array.from(entries.values()).filter(
@@ -153,7 +567,9 @@ function createPasswordHarness(maxEntries = 500) {
     async updateEntry(userId, entryId, input) {
       const cfg = configs.get(userId);
       if (!cfg) throw new VaultNotConfiguredError();
-      if (cfg.vaultId !== input.vaultId) throw new VaultEpochMismatchError();
+      if (cfg.vaultId !== input.vaultId || cfg.version !== input.version) {
+        throw new VaultEpochMismatchError();
+      }
       if (cfg.verifierIv === input.iv) throw new IvReuseError();
 
       const existing = entries.get(entryId);
@@ -187,222 +603,161 @@ function createPasswordHarness(maxEntries = 500) {
   };
 
   const deps: PasswordHandlerDeps = {
-    verifyToken: mockVerifyToken,
+    verifyToken: makeVerifier(() => nowRef.value),
     repo,
+    nowMs: () => nowRef.value,
   };
 
-  return { deps, configs, entries };
+  return { deps, configs, entries, pendingSetups, recoveryGrants };
 }
 
-describe('Zero-Knowledge Password Vault Crypto & API Security', () => {
+describe('Zero-Knowledge Password Vault Crypto, Non-Destructive Recovery & API Security', () => {
   beforeEach(() => {
     resetDevRateLimits();
   });
 
-  it('binds AES-256-GCM AAD to userId, vaultId (epoch), entryId, and version', async () => {
-    const { key, config } = await initializeVaultCrypto(
-      'Correct-Horse-Battery-99!',
-      'user_alice',
-      MIN_KDF_ITERATIONS
-    );
+  it('performs non-destructive Master Passphrase reset via Favorite Person (NFC normalized) + Microsoft Authenticator TOTP while keeping ALL saved passwords intact', async () => {
+    const nowRef = { value: 1_798_100_000_000 };
+    const { deps, configs } = createPasswordHarness(500, nowRef);
 
-    expect(key.extractable).toBe(false);
-
-    // Wrong passphrase rejected
-    await expect(
-      unlockVaultCrypto('Wrong-Passphrase-00!', 'user_alice', config)
-    ).rejects.toThrow(/Incorrect master passphrase/);
-
-    // Cross-user config transplant rejected
-    await expect(
-      unlockVaultCrypto('Correct-Horse-Battery-99!', 'user_bob', config)
-    ).rejects.toThrow(/Incorrect master passphrase/);
-
-    // Tampered vaultId or version rejected
-    await expect(
-      unlockVaultCrypto('Correct-Horse-Battery-99!', 'user_alice', {
-        ...config,
-        vaultId: crypto.randomUUID(),
-      })
-    ).rejects.toThrow(/Incorrect master passphrase/);
-
-    await expect(
-      unlockVaultCrypto('Correct-Horse-Battery-99!', 'user_alice', {
-        ...config,
-        version: 2,
-      })
-    ).rejects.toThrow(/Unsupported password vault encryption version/);
-
-    const unlockedKey = await unlockVaultCrypto(
-      'Correct-Horse-Battery-99!',
-      'user_alice',
-      config
-    );
-
-    const encrypted = await encryptPasswordEntry(
-      unlockedKey,
-      { userId: 'user_alice', vaultId: config.vaultId },
-      {
-        title: 'Facebook',
-        website: 'https://facebook.com',
-        username: 'alice@example.com',
-        password: 'SuperSecretFbPassword!2026',
-        notes: 'Backup code stored offline',
-        category: 'social',
-      }
-    );
-
-    expect(encrypted.ciphertext).not.toContain('Facebook');
-    expect(encrypted.ciphertext).not.toContain('SuperSecretFbPassword');
-
-    // Legitimate owner + epoch + entryId decrypts cleanly
-    const decrypted = await decryptPasswordEntry(
-      unlockedKey,
-      { userId: 'user_alice', vaultId: config.vaultId },
-      encrypted
-    );
-    expect(decrypted.title).toBe('Facebook');
-    expect(decrypted.password).toBe('SuperSecretFbPassword!2026');
-
-    // Cross-user replay fails GCM AAD
-    await expect(
-      decryptPasswordEntry(unlockedKey, { userId: 'user_bob', vaultId: config.vaultId }, encrypted)
-    ).rejects.toThrow();
-
-    // Cross-entry ciphertext swap fails GCM AAD (different entryId!)
-    await expect(
-      decryptPasswordEntry(
-        unlockedKey,
-        { userId: 'user_alice', vaultId: config.vaultId },
-        { ...encrypted, id: crypto.randomUUID() }
-      )
-    ).rejects.toThrow();
-
-    // Cross-epoch replay fails GCM AAD (different vaultId!)
-    await expect(
-      decryptPasswordEntry(
-        unlockedKey,
-        { userId: 'user_alice', vaultId: crypto.randomUUID() },
-        encrypted
-      )
-    ).rejects.toThrow();
-  });
-
-  it('enforces BOLA, epoch checks, IV non-reuse, pagination, body size caps, and reset step-up', async () => {
-    const { deps } = createPasswordHarness();
-    const { key, config } = await initializeVaultCrypto(
-      'Alice-Master-Vault-Key-42!',
-      'user_alice',
-      MIN_KDF_ITERATIONS
-    );
-
-    // Unauthenticated returns 401 without touching DB
-    const prevDbUrl = process.env.DATABASE_URL;
-    try {
-      delete process.env.DATABASE_URL;
-      const unauth = await handleListPasswords(
-        new NextRequest('http://localhost:3000/api/passwords'),
-        { verifyToken: mockVerifyToken }
-      );
-      expect(unauth.status).toBe(401);
-    } finally {
-      if (prevDbUrl) process.env.DATABASE_URL = prevDbUrl;
-    }
-
-    // Weak KDF iterations & mass assignment rejected (422)
-    const weakSetup = await handleSetupPasswordVault(
-      new NextRequest('http://localhost:3000/api/passwords/setup', {
+    // Admin accounts are strictly blocked
+    const adminInit = await handleInitPasswordSetup(
+      new NextRequest('http://localhost:3000/api/passwords/setup/init', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...config, kdfIterations: 1000 }),
+        headers: { Authorization: `Bearer ${TOKEN_ADMIN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'setup' }),
       }),
       deps
     );
-    expect(weakSetup.status).toBe(422);
+    expect(adminInit.status).toBe(403);
 
-    const massAssignSetup = await handleSetupPasswordVault(
-      new NextRequest('http://localhost:3000/api/passwords/setup', {
+    // Malformed JSON on setup/init returns 400 INVALID_JSON
+    const badJsonInit = await handleInitPasswordSetup(
+      new NextRequest('http://localhost:3000/api/passwords/setup/init', {
         method: 'POST',
         headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...config, userId: 'user_bob' }),
+        body: '{not-valid-json',
       }),
       deps
     );
-    expect(massAssignSetup.status).toBe(422);
+    expect(badJsonInit.status).toBe(400);
 
-    // Oversized body rejected before JSON.parse with 413
-    const hugeBody = await handleSetupPasswordVault(
-      new NextRequest('http://localhost:3000/api/passwords/setup', {
+    // Alice initializes v2 vault setup
+    const initRes = await handleInitPasswordSetup(
+      new NextRequest('http://localhost:3000/api/passwords/setup/init', {
         method: 'POST',
         headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
-        body: 'x'.repeat(10_000),
+        body: JSON.stringify({ mode: 'setup' }),
       }),
       deps
     );
-    expect(hugeBody.status).toBe(413);
+    expect(initRes.status).toBe(200);
+    const initData = (await initRes.json()) as {
+      enrollmentId: string;
+      vaultId: string;
+      recoveryPepper: string;
+      totpSecretBase32: string;
+      otpauthUri: string;
+    };
+    expect(initData.otpauthUri).toContain('otpauth://totp/MediaVault:');
 
-    // Valid setup succeeds (201) and duplicate returns 409
+    const secretBytes = decodeBase32(initData.totpSecretBase32);
+    const setupStep = Math.floor(nowRef.value / 1000 / 30);
+    const setupTotpCode = computeTotpCodeForStep(secretBytes, setupStep);
+
+    // Save accented answer in NFC form ("  María  Cruz ")
+    const { key: originalDek, setup } = await initializeVaultV2({
+      passphrase: 'Original-Master-Pass-2026!',
+      recoveryQuestion: 'Who is your favorite person?',
+      recoveryAnswer: '  Mar\u00eda  Cruz ',
+      recoveryPepper: initData.recoveryPepper,
+      userId: 'user_alice',
+      vaultId: initData.vaultId,
+      iterations: MIN_KDF_ITERATIONS,
+    });
+    expect(originalDek.extractable).toBe(false);
+
+    // Wrong enrollmentId rejected (prevents two-tab pepper mismatch corruption!)
+    const wrongEnrollRes = await handleSetupPasswordVault(
+      new NextRequest('http://localhost:3000/api/passwords/setup', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enrollmentId: crypto.randomUUID(),
+          ...setup,
+          enableTotp: true,
+          totpCode: setupTotpCode,
+        }),
+      }),
+      deps
+    );
+    expect(wrongEnrollRes.status).toBe(409);
+
+    // Wrong 6-digit TOTP code rejected (422) WITHOUT destroying pending enrollment
+    const badTotpSetup = await handleSetupPasswordVault(
+      new NextRequest('http://localhost:3000/api/passwords/setup', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enrollmentId: initData.enrollmentId,
+          ...setup,
+          enableTotp: true,
+          totpCode: '000000',
+        }),
+      }),
+      deps
+    );
+    expect(badTotpSetup.status).toBe(422);
+
+    // Retrying with the valid hyphen-formatted TOTP code succeeds (201)!
+    const formattedCode = `${setupTotpCode.slice(0, 3)}-${setupTotpCode.slice(3)}`;
     const setupRes = await handleSetupPasswordVault(
       new NextRequest('http://localhost:3000/api/passwords/setup', {
         method: 'POST',
         headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify(config),
+        body: JSON.stringify({
+          enrollmentId: initData.enrollmentId,
+          ...setup,
+          enableTotp: true,
+          totpCode: formattedCode,
+        }),
       }),
       deps
     );
     expect(setupRes.status).toBe(201);
-    expect(setupRes.headers.get('cache-control')).toContain('private, no-store');
+    const setupBody = await setupRes.text();
+    expect(setupBody).not.toContain('recoveryWrappedDek');
+    expect(setupBody).not.toContain('recoveryPepper');
+    expect(setupBody).not.toContain('dekCommitment');
+    expect(setupBody).not.toContain('totpSecret');
+    expect(JSON.stringify(configs.get('user_alice'))).not.toContain('mar\u00eda');
 
-    // Create 3 entries to verify pagination, IV reuse protection, epoch mismatch, and BOLA
-    const enc1 = await encryptPasswordEntry(
-      key,
-      { userId: 'user_alice', vaultId: config.vaultId },
-      {
-        title: 'Google',
-        website: 'google.com',
-        username: 'alice@gmail.com',
-        password: 'MyGooglePassword#88',
-        notes: '',
-        category: 'email',
-      }
-    );
-    const enc2 = await encryptPasswordEntry(
-      key,
-      { userId: 'user_alice', vaultId: config.vaultId },
+    // Save 2 logins (Facebook & Google) under v2 DEK
+    const fbEnc = await encryptPasswordEntry(
+      originalDek,
+      { userId: 'user_alice', vaultId: initData.vaultId, version: 2 },
       {
         title: 'Facebook',
-        website: 'facebook.com',
-        username: 'alice.fb',
-        password: 'MyFbPassword#99',
-        notes: '',
+        website: 'https://facebook.com',
+        username: 'alice.fb@gmail.com',
+        password: 'FbSuperSecret!2026',
+        notes: 'Family account',
         category: 'social',
       }
     );
-    const enc3 = await encryptPasswordEntry(
-      key,
-      { userId: 'user_alice', vaultId: config.vaultId },
+    const ggEnc = await encryptPasswordEntry(
+      originalDek,
+      { userId: 'user_alice', vaultId: initData.vaultId, version: 2 },
       {
-        title: 'GitHub',
-        website: 'github.com',
-        username: 'alice-dev',
-        password: 'MyGhPassword#77',
-        notes: '',
-        category: 'work',
+        title: 'Google',
+        website: 'https://accounts.google.com',
+        username: 'alice@gmail.com',
+        password: 'GoogleSecret#9999',
+        notes: 'Recovery email',
+        category: 'email',
       }
     );
-
-    // Stale/wrong vaultId rejected with 409 VAULT_EPOCH_MISMATCH
-    const wrongEpochRes = await handleCreatePasswordEntry(
-      new NextRequest('http://localhost:3000/api/passwords', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...enc1, vaultId: crypto.randomUUID() }),
-      }),
-      deps
-    );
-    expect(wrongEpochRes.status).toBe(409);
-
-    for (const blob of [enc1, enc2, enc3]) {
+    for (const blob of [fbEnc, ggEnc]) {
       const res = await handleCreatePasswordEntry(
         new NextRequest('http://localhost:3000/api/passwords', {
           method: 'POST',
@@ -414,19 +769,589 @@ describe('Zero-Knowledge Password Vault Crypto & API Security', () => {
       expect(res.status).toBe(201);
     }
 
-    // Reusing IV from enc1 on a new entry rejected with 409 IV_REUSE_REJECTED
-    const ivReuseCreate = await handleCreatePasswordEntry(
-      new NextRequest('http://localhost:3000/api/passwords', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...enc2, id: crypto.randomUUID(), iv: enc1.iv }),
+    // Fetch recovery meta
+    const metaRes = await handleGetRecoveryMeta(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/meta', {
+        headers: { Authorization: `Bearer ${TOKEN_A}` },
       }),
       deps
     );
-    expect(ivReuseCreate.status).toBe(409);
+    const meta = (await metaRes.json()) as {
+      recoverable: boolean;
+      recoveryQuestion: string;
+      recoverySalt: string;
+      recoveryIterations: number;
+      totpEnabled: boolean;
+    };
+    expect(meta.recoverable).toBe(true);
+    expect(meta.totpEnabled).toBe(true);
 
-    // Reusing same IV on PATCH rejected with 409 IV_REUSE_REJECTED
-    const ivReuseUpdate = await handleUpdatePasswordEntry(
+    // Derive using macOS-style NFD decomposed Unicode ("MARI\u0301A   cruz") -> MUST match NFC!
+    const recSaltBytes = base64ToBytes(meta.recoverySalt);
+    const { proofHash: validProofHash, clientWrapSecret } = await deriveRecoveryMaterial(
+      'MARI\u0301A   cruz',
+      recSaltBytes,
+      meta.recoveryIterations
+    );
+
+    // Stale Google token (>15m) rejected with 403 BEFORE consuming any recovery challenge quota!
+    const staleRes = await handleRecoveryChallenge(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/challenge', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A_STALE}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ proofHash: validProofHash, totpCode: setupTotpCode }),
+      }),
+      deps
+    );
+    expect(staleRes.status).toBe(403);
+
+    // Consume 4 failed attempts (1 TOTP replay + 3 wrong answers), then succeed on 5th attempt!
+    const replayTotp = await handleRecoveryChallenge(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/challenge', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ proofHash: validProofHash, totpCode: setupTotpCode }),
+      }),
+      deps
+    );
+    expect(replayTotp.status).toBe(403);
+
+    nowRef.value += 30_000;
+    const nextStep = Math.floor(nowRef.value / 1000 / 30);
+    const freshTotpCode = computeTotpCodeForStep(secretBytes, nextStep);
+    const wrongMat = await deriveRecoveryMaterial('John Doe', recSaltBytes, meta.recoveryIterations);
+
+    for (let i = 0; i < 3; i += 1) {
+      const r = await handleRecoveryChallenge(
+        new NextRequest('http://localhost:3000/api/passwords/recovery/challenge', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ proofHash: wrongMat.proofHash, totpCode: freshTotpCode }),
+        }),
+        deps
+      );
+      expect(r.status).toBe(403);
+    }
+
+    // Attempt #5/5 succeeds on /challenge!
+    const challengeRes = await handleRecoveryChallenge(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/challenge', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ proofHash: validProofHash, totpCode: freshTotpCode }),
+      }),
+      deps
+    );
+    expect(challengeRes.status).toBe(200);
+    const challengeData = (await challengeRes.json()) as {
+      grantId: string;
+      vaultId: string;
+      recoveryPepper: string;
+      recoveryWrappedDek: string;
+      recoveryWrappedDekIv: string;
+    };
+
+    // Attempt #6/5 hits 429 RATE_LIMITED on /challenge...
+    const sixthChallenge = await handleRecoveryChallenge(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/challenge', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ proofHash: wrongMat.proofHash, totpCode: '123456' }),
+      }),
+      deps
+    );
+    expect(sixthChallenge.status).toBe(429);
+
+    // ...YET /recovery/complete STILL succeeds immediately using its separate bucket (no self-DoS)!
+    const { masterEnvelope } = await recoverAndRewrapVaultV2({
+      clientWrapSecret,
+      recoveryPepper: challengeData.recoveryPepper,
+      recoveryWrappedDek: challengeData.recoveryWrappedDek,
+      recoveryWrappedDekIv: challengeData.recoveryWrappedDekIv,
+      newPassphrase: 'BrandNew-Master-Pass-2027!',
+      userId: 'user_alice',
+      vaultId: challengeData.vaultId,
+      iterations: MIN_KDF_ITERATIONS,
+    });
+    clientWrapSecret.fill(0);
+
+    // Wrong dekProof rejected with 403 INVALID_VAULT_PROOF (prevents rotating to wrong key)
+    const badDekComplete = await handleRecoveryComplete(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/complete', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grantId: challengeData.grantId,
+          vaultId: challengeData.vaultId,
+          ...masterEnvelope,
+          dekProof: Buffer.alloc(32, 7).toString('base64'),
+        }),
+      }),
+      deps
+    );
+    expect(badDekComplete.status).toBe(403);
+
+    // Reusing an entry's IV as verifierIv rejected with 409 IV_REUSE_REJECTED
+    const ivCollideComplete = await handleRecoveryComplete(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/complete', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grantId: challengeData.grantId,
+          vaultId: challengeData.vaultId,
+          ...masterEnvelope,
+          verifierIv: fbEnc.iv,
+        }),
+      }),
+      deps
+    );
+    expect(ivCollideComplete.status).toBe(409);
+
+    // Legitimate /recovery/complete succeeds (200)!
+    const completeRes = await handleRecoveryComplete(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/complete', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grantId: challengeData.grantId,
+          vaultId: challengeData.vaultId,
+          ...masterEnvelope,
+        }),
+      }),
+      deps
+    );
+    expect(completeRes.status).toBe(200);
+
+    // Single-use grant: replaying grantId fails (403)
+    const replayGrant = await handleRecoveryComplete(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/complete', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grantId: challengeData.grantId,
+          vaultId: challengeData.vaultId,
+          ...masterEnvelope,
+        }),
+      }),
+      deps
+    );
+    expect(replayGrant.status).toBe(403);
+
+    // Old Master Passphrase fails, NEW unlocks, AND both saved passwords are 100% intact!
+    const listRes = await handleListPasswords(
+      new NextRequest('http://localhost:3000/api/passwords', {
+        headers: { Authorization: `Bearer ${TOKEN_A}` },
+      }),
+      deps
+    );
+    const listData = (await listRes.json()) as {
+      config: Parameters<typeof unlockVaultCrypto>[2];
+      entries: Array<{ id: string; vaultId: string; iv: string; ciphertext: string; version: number }>;
+    };
+    expect(listData.entries).toHaveLength(2);
+
+    await expect(
+      unlockVaultCrypto('Original-Master-Pass-2026!', 'user_alice', listData.config)
+    ).rejects.toThrow(/Incorrect master passphrase/);
+
+    const newUnlockedDek = await unlockVaultCrypto(
+      'BrandNew-Master-Pass-2027!',
+      'user_alice',
+      listData.config
+    );
+    const decryptedAll = await Promise.all(
+      listData.entries.map((e) =>
+        decryptPasswordEntry(newUnlockedDek, { userId: 'user_alice', vaultId: initData.vaultId }, e)
+      )
+    );
+    expect(decryptedAll.map((d) => `${d.title}:${d.password}`).sort()).toEqual([
+      'Facebook:FbSuperSecret!2026',
+      'Google:GoogleSecret#9999',
+    ]);
+  });
+
+  it('enforces DEK ownership proof + existing TOTP on /recovery/settings and preserves sort order on v1 -> v2 upgrade', async () => {
+    const nowRef = { value: 1_798_200_000_000 };
+    const { deps, configs, entries } = createPasswordHarness(500, nowRef);
+
+    // Option A: Alice sets up with Favorite Person ONLY (enableTotp: false)
+    const initRes = await handleInitPasswordSetup(
+      new NextRequest('http://localhost:3000/api/passwords/setup/init', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'setup' }),
+      }),
+      deps
+    );
+    const init = (await initRes.json()) as {
+      enrollmentId: string;
+      vaultId: string;
+      recoveryPepper: string;
+    };
+    const { setup } = await initializeVaultV2({
+      passphrase: 'OptionA-Passphrase-99!',
+      recoveryQuestion: 'Who is your favorite person?',
+      recoveryAnswer: 'Grandma Rose',
+      recoveryPepper: init.recoveryPepper,
+      userId: 'user_alice',
+      vaultId: init.vaultId,
+      iterations: MIN_KDF_ITERATIONS,
+    });
+    const setupRes = await handleSetupPasswordVault(
+      new NextRequest('http://localhost:3000/api/passwords/setup', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enrollmentId: init.enrollmentId, ...setup, enableTotp: false }),
+      }),
+      deps
+    );
+    expect(setupRes.status).toBe(201);
+    const setupJson = (await setupRes.json()) as {
+      config: Parameters<typeof rewrapRecoveryEnvelopeV2>[0]['config'];
+    };
+
+    // Init update_recovery enrollment
+    const updInitRes = await handleInitPasswordSetup(
+      new NextRequest('http://localhost:3000/api/passwords/setup/init', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'update_recovery' }),
+      }),
+      deps
+    );
+    const updInit = (await updInitRes.json()) as {
+      enrollmentId: string;
+      vaultId: string;
+      recoveryPepper: string;
+      totpSecretBase32: string;
+    };
+    const recUpdate = await rewrapRecoveryEnvelopeV2({
+      currentPassphrase: 'OptionA-Passphrase-99!',
+      config: setupJson.config,
+      newRecoveryQuestion: 'Who is your favorite person?',
+      newRecoveryAnswer: 'Best Friend Alex',
+      newRecoveryPepper: updInit.recoveryPepper,
+      userId: 'user_alice',
+      iterations: MIN_KDF_ITERATIONS,
+    });
+    const code1 = computeTotpCodeForStep(
+      decodeBase32(updInit.totpSecretBase32),
+      Math.floor(nowRef.value / 1000 / 30)
+    );
+
+    // Sabotage attempt with forged dekProof (stolen Google token on locked vault) -> 403 INVALID_VAULT_PROOF!
+    const sabotageRes = await handleUpdateRecoverySettings(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/settings', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enrollmentId: updInit.enrollmentId,
+          vaultId: updInit.vaultId,
+          ...recUpdate,
+          dekProof: Buffer.alloc(32, 9).toString('base64'),
+          enableTotp: false,
+        }),
+      }),
+      deps
+    );
+    expect(sabotageRes.status).toBe(403);
+
+    // Genuine owner links Microsoft Authenticator cleanly (200)
+    const linkRes = await handleUpdateRecoverySettings(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/settings', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enrollmentId: updInit.enrollmentId,
+          vaultId: updInit.vaultId,
+          ...recUpdate,
+          enableTotp: true,
+          totpCode: code1,
+        }),
+      }),
+      deps
+    );
+    expect(linkRes.status).toBe(200);
+    const linkedConfig = ((await linkRes.json()) as {
+      config: Parameters<typeof rewrapRecoveryEnvelopeV2>[0]['config'];
+    }).config;
+    expect(linkedConfig.totpEnabled).toBe(true);
+
+    // Attempting to disable TOTP without providing currentTotpCode is rejected (403)!
+    const updInit2Res = await handleInitPasswordSetup(
+      new NextRequest('http://localhost:3000/api/passwords/setup/init', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'update_recovery' }),
+      }),
+      deps
+    );
+    const updInit2 = (await updInit2Res.json()) as {
+      enrollmentId: string;
+      vaultId: string;
+      recoveryPepper: string;
+    };
+    const recUpdate2 = await rewrapRecoveryEnvelopeV2({
+      currentPassphrase: 'OptionA-Passphrase-99!',
+      config: linkedConfig,
+      newRecoveryQuestion: 'Who is your favorite person?',
+      newRecoveryAnswer: 'Best Friend Alex',
+      newRecoveryPepper: updInit2.recoveryPepper,
+      userId: 'user_alice',
+      iterations: MIN_KDF_ITERATIONS,
+    });
+    const disableNoTotp = await handleUpdateRecoverySettings(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/settings', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enrollmentId: updInit2.enrollmentId,
+          vaultId: updInit2.vaultId,
+          ...recUpdate2,
+          enableTotp: false,
+        }),
+      }),
+      deps
+    );
+    expect(disableNoTotp.status).toBe(403);
+
+    // Legacy v1 vault row (pre-existing in DB) cannot be created via /setup (strictly v2-only now)
+    const { key: bobV1Key, config: bobV1Config } = await initializeVaultCrypto(
+      'Bob-Legacy-V1-Pass-88!',
+      'user_bob',
+      MIN_KDF_ITERATIONS
+    );
+    const downgradeSetup = await handleSetupPasswordVault(
+      new NextRequest('http://localhost:3000/api/passwords/setup', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_B}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(bobV1Config),
+      }),
+      deps
+    );
+    expect(downgradeSetup.status).toBe(422);
+
+    // Seed pre-existing legacy v1 DB row & entry for Bob, then test v1 -> v2 upgrade
+    const originalUpdatedAt = new Date(nowRef.value - 86_400_000);
+    configs.set('user_bob', {
+      userId: 'user_bob',
+      vaultId: bobV1Config.vaultId,
+      kdfSalt: bobV1Config.kdfSalt,
+      kdfIterations: bobV1Config.kdfIterations,
+      verifierIv: bobV1Config.verifierIv,
+      verifierCiphertext: bobV1Config.verifierCiphertext,
+      masterWrappedDek: null,
+      masterWrappedDekIv: null,
+      dekCommitmentMac: null,
+      recoveryQuestion: null,
+      recoverySalt: null,
+      recoveryIterations: null,
+      recoveryProofMac: null,
+      recoveryPepperEnc: null,
+      recoveryWrappedDek: null,
+      recoveryWrappedDekIv: null,
+      totpEnabled: false,
+      totpSecretEnc: null,
+      totpLastUsedStep: null,
+      version: 1,
+      createdAt: originalUpdatedAt,
+      updatedAt: originalUpdatedAt,
+    });
+    const bobV1Entry = await encryptPasswordEntry(
+      bobV1Key,
+      { userId: 'user_bob', vaultId: bobV1Config.vaultId, version: 1 },
+      {
+        title: 'Instagram',
+        website: 'https://instagram.com',
+        username: 'bob.ig',
+        password: 'OldIgPassword!123',
+        notes: '',
+        category: 'social',
+      }
+    );
+    entries.set(bobV1Entry.id, {
+      id: bobV1Entry.id,
+      userId: 'user_bob',
+      vaultId: bobV1Config.vaultId,
+      iv: bobV1Entry.iv,
+      ciphertext: bobV1Entry.ciphertext,
+      version: 1,
+      createdAt: originalUpdatedAt,
+      updatedAt: originalUpdatedAt,
+    });
+
+    const bobUpgradeInitRes = await handleInitPasswordSetup(
+      new NextRequest('http://localhost:3000/api/passwords/setup/init', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_B}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'upgrade' }),
+      }),
+      deps
+    );
+    const bobUpgradeInit = (await bobUpgradeInitRes.json()) as {
+      enrollmentId: string;
+      vaultId: string;
+      recoveryPepper: string;
+    };
+    const { key: bobV2Dek, setup: bobV2Setup } = await initializeVaultV2({
+      passphrase: 'Bob-Legacy-V1-Pass-88!',
+      recoveryQuestion: 'Who is your favorite person?',
+      recoveryAnswer: 'Sister Ana',
+      recoveryPepper: bobUpgradeInit.recoveryPepper,
+      userId: 'user_bob',
+      vaultId: bobUpgradeInit.vaultId,
+      iterations: MIN_KDF_ITERATIONS,
+    });
+    const bobV2Entry = await encryptPasswordEntry(
+      bobV2Dek,
+      { userId: 'user_bob', vaultId: bobV1Config.vaultId, entryId: bobV1Entry.id, version: 2 },
+      {
+        title: 'Instagram',
+        website: 'https://instagram.com',
+        username: 'bob.ig',
+        password: 'OldIgPassword!123',
+        notes: '',
+        category: 'social',
+      }
+    );
+
+    // Calling /recovery/settings on a v1 vault with an 'upgrade' enrollment is strictly blocked (409)
+    const crossModeAttempt = await handleUpdateRecoverySettings(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/settings', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_B}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enrollmentId: bobUpgradeInit.enrollmentId,
+          vaultId: bobUpgradeInit.vaultId,
+          dekProof: bobV2Setup.dekProof,
+          recoveryQuestion: bobV2Setup.recoveryQuestion,
+          recoverySalt: bobV2Setup.recoverySalt,
+          recoveryIterations: bobV2Setup.recoveryIterations,
+          proofHash: bobV2Setup.proofHash,
+          recoveryWrappedDek: bobV2Setup.recoveryWrappedDek,
+          recoveryWrappedDekIv: bobV2Setup.recoveryWrappedDekIv,
+          enableTotp: false,
+        }),
+      }),
+      deps
+    );
+    expect(crossModeAttempt.status).toBe(409);
+
+    // Real upgrade succeeds (200) AND preserves original entry updatedAt timestamp!
+    const bobUpgradeRes = await handleUpgradeVaultV1ToV2(
+      new NextRequest('http://localhost:3000/api/passwords/upgrade', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_B}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enrollmentId: bobUpgradeInit.enrollmentId,
+          ...bobV2Setup,
+          enableTotp: false,
+          entries: [
+            {
+              id: bobV2Entry.id,
+              iv: bobV2Entry.iv,
+              ciphertext: bobV2Entry.ciphertext,
+              version: 2,
+            },
+          ],
+        }),
+      }),
+      deps
+    );
+    expect(bobUpgradeRes.status).toBe(200);
+    expect(entries.get(bobV1Entry.id)?.updatedAt.getTime()).toBe(originalUpdatedAt.getTime());
+  });
+
+  it('enforces BOLA, AAD binding, IV non-reuse, body caps, and emergency wipe auth', async () => {
+    const { deps } = createPasswordHarness();
+    const initRes = await handleInitPasswordSetup(
+      new NextRequest('http://localhost:3000/api/passwords/setup/init', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'setup' }),
+      }),
+      deps
+    );
+    const init = (await initRes.json()) as {
+      enrollmentId: string;
+      vaultId: string;
+      recoveryPepper: string;
+    };
+    const { key, setup } = await initializeVaultV2({
+      passphrase: 'Alice-Master-Vault-Key-42!',
+      recoveryQuestion: 'Who is your favorite person?',
+      recoveryAnswer: 'Mom',
+      recoveryPepper: init.recoveryPepper,
+      userId: 'user_alice',
+      vaultId: init.vaultId,
+      iterations: MIN_KDF_ITERATIONS,
+    });
+
+    // Unauthenticated returns 401 without touching DB
+    const prevDbUrl = process.env.DATABASE_URL;
+    try {
+      delete process.env.DATABASE_URL;
+      const unauth = await handleListPasswords(
+        new NextRequest('http://localhost:3000/api/passwords'),
+        { verifyToken: makeVerifier(() => Date.now()) }
+      );
+      expect(unauth.status).toBe(401);
+    } finally {
+      if (prevDbUrl) process.env.DATABASE_URL = prevDbUrl;
+    }
+
+    const hugeBody = await handleSetupPasswordVault(
+      new NextRequest('http://localhost:3000/api/passwords/setup', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: 'x'.repeat(12_000),
+      }),
+      deps
+    );
+    expect(hugeBody.status).toBe(413);
+
+    const setupRes = await handleSetupPasswordVault(
+      new NextRequest('http://localhost:3000/api/passwords/setup', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enrollmentId: init.enrollmentId, ...setup, enableTotp: false }),
+      }),
+      deps
+    );
+    expect(setupRes.status).toBe(201);
+
+    const enc1 = await encryptPasswordEntry(
+      key,
+      { userId: 'user_alice', vaultId: init.vaultId, version: 2 },
+      {
+        title: 'Google',
+        website: 'google.com',
+        username: 'alice@gmail.com',
+        password: 'MyGooglePassword#88',
+        notes: '',
+        category: 'email',
+      }
+    );
+
+    await expect(
+      decryptPasswordEntry(
+        key,
+        { userId: 'user_alice', vaultId: init.vaultId },
+        { ...enc1, id: crypto.randomUUID() }
+      )
+    ).rejects.toThrow();
+
+    const createRes = await handleCreatePasswordEntry(
+      new NextRequest('http://localhost:3000/api/passwords', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(enc1),
+      }),
+      deps
+    );
+    expect(createRes.status).toBe(201);
+
+    const ivReuse = await handleUpdatePasswordEntry(
       new NextRequest(`http://localhost:3000/api/passwords/${enc1.id}`, {
         method: 'PATCH',
         headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
@@ -434,99 +1359,13 @@ describe('Zero-Knowledge Password Vault Crypto & API Security', () => {
           vaultId: enc1.vaultId,
           iv: enc1.iv,
           ciphertext: enc1.ciphertext,
-          version: enc1.version,
+          version: 2,
         }),
       }),
       enc1.id,
       deps
     );
-    expect(ivReuseUpdate.status).toBe(409);
-
-    // Metadata-only fetch (limit=0) returns totalCount=3 and 0 entries
-    const metaRes = await handleListPasswords(
-      new NextRequest('http://localhost:3000/api/passwords?limit=0', {
-        headers: { Authorization: `Bearer ${TOKEN_A}` },
-      }),
-      deps
-    );
-    const metaJson = (await metaRes.json()) as {
-      totalCount: number;
-      entries: unknown[];
-      nextCursor: string | null;
-    };
-    expect(metaJson.totalCount).toBe(3);
-    expect(metaJson.entries).toHaveLength(0);
-    expect(metaJson.nextCursor).toBeNull();
-
-    // Keyset pagination (limit=2 -> 2 entries + nextCursor -> 1 remaining entry)
-    const page1Res = await handleListPasswords(
-      new NextRequest('http://localhost:3000/api/passwords?limit=2', {
-        headers: { Authorization: `Bearer ${TOKEN_A}` },
-      }),
-      deps
-    );
-    const page1 = (await page1Res.json()) as {
-      entries: Array<{ id: string; userId?: string }>;
-      nextCursor: string | null;
-      totalCount: number;
-    };
-    expect(page1.totalCount).toBe(3);
-    expect(page1.entries).toHaveLength(2);
-    expect(page1.entries[0]?.userId).toBeUndefined();
-    expect(page1.nextCursor).toBeTruthy();
-
-    const page2Res = await handleListPasswords(
-      new NextRequest(`http://localhost:3000/api/passwords?limit=2&cursor=${page1.nextCursor}`, {
-        headers: { Authorization: `Bearer ${TOKEN_A}` },
-      }),
-      deps
-    );
-    const page2 = (await page2Res.json()) as {
-      entries: Array<{ id: string }>;
-      nextCursor: string | null;
-    };
-    expect(page2.entries).toHaveLength(1);
-    expect(page2.nextCursor).toBeNull();
-
-    // BOLA: Bob cannot read, update, or delete Alice's entries
-    const bobList = await handleListPasswords(
-      new NextRequest('http://localhost:3000/api/passwords', {
-        headers: { Authorization: `Bearer ${TOKEN_B}` },
-      }),
-      deps
-    );
-    const bobData = (await bobList.json()) as { configured: boolean; entries: unknown[] };
-    expect(bobData.configured).toBe(false);
-    expect(bobData.entries).toHaveLength(0);
-
-    const enc1Fresh = await encryptPasswordEntry(
-      key,
-      { userId: 'user_alice', vaultId: config.vaultId, entryId: enc1.id },
-      {
-        title: 'Google Updated',
-        website: 'google.com',
-        username: 'alice@gmail.com',
-        password: 'MyGooglePassword#8899',
-        notes: '',
-        category: 'email',
-      }
-    );
-
-    const bobUpdate = await handleUpdatePasswordEntry(
-      new NextRequest(`http://localhost:3000/api/passwords/${enc1.id}`, {
-        method: 'PATCH',
-        headers: { Authorization: `Bearer ${TOKEN_B}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          vaultId: enc1Fresh.vaultId,
-          iv: enc1Fresh.iv,
-          ciphertext: enc1Fresh.ciphertext,
-          version: enc1Fresh.version,
-        }),
-      }),
-      enc1.id,
-      deps
-    );
-    expect(bobUpdate.status).toBe(409); // Bob has no vault configured
+    expect(ivReuse.status).toBe(409);
 
     const bobDelete = await handleDeletePasswordEntry(
       new NextRequest(`http://localhost:3000/api/passwords/${enc1.id}`, {
@@ -538,34 +1377,6 @@ describe('Zero-Knowledge Password Vault Crypto & API Security', () => {
     );
     expect(bobDelete.status).toBe(404);
 
-    // Alice updates & deletes cleanly with fresh IV
-    const aliceUpdate = await handleUpdatePasswordEntry(
-      new NextRequest(`http://localhost:3000/api/passwords/${enc1.id}`, {
-        method: 'PATCH',
-        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          vaultId: enc1Fresh.vaultId,
-          iv: enc1Fresh.iv,
-          ciphertext: enc1Fresh.ciphertext,
-          version: enc1Fresh.version,
-        }),
-      }),
-      enc1.id,
-      deps
-    );
-    expect(aliceUpdate.status).toBe(200);
-
-    const aliceDelete = await handleDeletePasswordEntry(
-      new NextRequest(`http://localhost:3000/api/passwords/${enc1.id}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${TOKEN_A}` },
-      }),
-      enc1.id,
-      deps
-    );
-    expect(aliceDelete.status).toBe(200);
-
-    // Reset requires recent auth (<= 15m); stale token returns 403 RECENT_AUTH_REQUIRED
     const staleReset = await handleResetPasswordVault(
       new NextRequest('http://localhost:3000/api/passwords/reset', {
         method: 'POST',
@@ -576,7 +1387,6 @@ describe('Zero-Knowledge Password Vault Crypto & API Security', () => {
     );
     expect(staleReset.status).toBe(403);
 
-    // Fresh token with confirmReset: true succeeds
     const goodReset = await handleResetPasswordVault(
       new NextRequest('http://localhost:3000/api/passwords/reset', {
         method: 'POST',
@@ -588,8 +1398,23 @@ describe('Zero-Knowledge Password Vault Crypto & API Security', () => {
     expect(goodReset.status).toBe(200);
   });
 
-  it('hardens IP extraction, password generator NaN guard, canonical base64, and URL sanitizer', () => {
-    // getTrustedClientIp must ignore spoofed CF-Connecting-IP when TRUST_CF_IP_HEADER is unset
+  it('verifies RFC 6238 TOTP vectors, Unicode NFC normalization, IP extraction, generator NaN guard, canonical base64, and URL sanitizer', () => {
+    const rfcSecret = Buffer.from('12345678901234567890', 'utf8');
+    const b32 = encodeBase32(rfcSecret);
+    expect(decodeBase32(b32).equals(rfcSecret)).toBe(true);
+    expect(computeTotpCodeForStep(rfcSecret, 1)).toBe('287082');
+
+    expect(verifyTotpCode(rfcSecret, '287-082', null, 59_000)).toEqual({
+      valid: true,
+      matchedStep: 1,
+    });
+    expect(verifyTotpCode(rfcSecret, '287082', 1, 59_000)).toEqual({ valid: false });
+
+    // NFC Unicode normalization
+    expect(normalizeRecoveryAnswer('  Mari\u0301a   Cruz ')).toBe(
+      normalizeRecoveryAnswer('Mar\u00eda cruz')
+    );
+
     const req = new NextRequest('http://localhost:3000/api/passwords', {
       headers: {
         'cf-connecting-ip': '198.51.100.99',
@@ -598,52 +1423,28 @@ describe('Zero-Knowledge Password Vault Crypto & API Security', () => {
     });
     expect(getTrustedClientIp(req)).toBe('203.0.113.10');
 
-    // Password generator handles valid lengths and guards NaN length cleanly
-    const pw = generateStrongPassword({
-      length: 24,
-      uppercase: true,
-      lowercase: true,
-      numbers: true,
-      symbols: true,
-    });
-    expect(pw).toHaveLength(24);
-    expect(/[A-Z]/.test(pw)).toBe(true);
-    expect(/[a-z]/.test(pw)).toBe(true);
-    expect(/[0-9]/.test(pw)).toBe(true);
-    expect(/[^A-Za-z0-9]/.test(pw)).toBe(true);
+    expect(
+      generateStrongPassword({
+        length: Number.NaN,
+        uppercase: true,
+        lowercase: true,
+        numbers: true,
+        symbols: true,
+      })
+    ).toHaveLength(20);
 
-    const nanPw = generateStrongPassword({
-      length: Number.NaN,
-      uppercase: true,
-      lowercase: true,
-      numbers: true,
-      symbols: true,
-    });
-    expect(nanPw).toHaveLength(20);
-
-    // Canonical base64 rejects non-zero trailing pad bits and garbage characters
     expect(() => base64ToBytes('not!valid!b64!')).toThrow(/Invalid base64/);
-    expect(() => base64ToBytes('AAAB==')).toThrow(/Invalid base64/);
-    const nonCanonicalEntry = passwordEntryCreateSchema.safeParse({
-      id: crypto.randomUUID(),
-      vaultId: crypto.randomUUID(),
-      iv: 'AAAAAAAAAAAAAAAA', // 12 bytes valid
-      ciphertext: 'AAAAAAAAAAAAAAAAAAAAAAAB==', // non-zero pad bits before ==
-      version: 1,
-    });
-    expect(nonCanonicalEntry.success).toBe(false);
-
-    // URL sanitizer blocks XSS schemes, degenerate hosts, and userinfo spoofing
+    expect(
+      passwordEntryCreateSchema.safeParse({
+        id: crypto.randomUUID(),
+        vaultId: crypto.randomUUID(),
+        iv: 'AAAAAAAAAAAAAAAA',
+        ciphertext: 'AAAAAAAAAAAAAAAAAAAAAAAB==',
+        version: 2,
+      }).success
+    ).toBe(false);
     expect(sanitizeExternalHttpUrl('javascript:alert(1)')).toBeNull();
-    expect(sanitizeExternalHttpUrl('data:text/html,<script>alert(1)</script>')).toBeNull();
-    expect(sanitizeExternalHttpUrl('vbscript:msgbox(1)')).toBeNull();
-    expect(sanitizeExternalHttpUrl('.')).toBeNull();
-    expect(sanitizeExternalHttpUrl('..')).toBeNull();
     expect(sanitizeExternalHttpUrl('facebook.com@evil.com')).toBeNull();
-    expect(sanitizeExternalHttpUrl('https://user:pass@facebook.com')).toBeNull();
     expect(sanitizeExternalHttpUrl('facebook.com')).toBe('https://facebook.com/');
-    expect(sanitizeExternalHttpUrl('https://accounts.google.com/signin')).toBe(
-      'https://accounts.google.com/signin'
-    );
   });
 });

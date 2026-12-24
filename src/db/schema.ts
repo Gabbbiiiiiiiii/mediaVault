@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm';
 import {
   bigint,
+  boolean,
   check,
   foreignKey,
   index,
@@ -97,8 +98,9 @@ export const userQuotas = pgTable(
 );
 
 /**
- * Per-user zero-knowledge Password Vault KDF parameters and encrypted verifier sentinel.
- * The server never receives the user's master passphrase or derived AES-256-GCM key.
+ * Per-user zero-knowledge Password Vault KDF parameters, DEK envelopes (v2),
+ * and split-custody recovery metadata (personal recovery question + optional Microsoft Authenticator TOTP).
+ * The server never receives the user's master passphrase, recovery answer, or decrypted DEK.
  */
 export const passwordVaultConfigs = pgTable(
   'password_vault_configs',
@@ -109,7 +111,21 @@ export const passwordVaultConfigs = pgTable(
     kdfIterations: integer('kdf_iterations').notNull().default(600_000),
     verifierIv: text('verifier_iv').notNull(),
     verifierCiphertext: text('verifier_ciphertext').notNull(),
-    version: integer('version').notNull().default(1),
+    // v2 Envelope Encryption (DEK wrapped by Master KEK and gated Recovery KEK)
+    masterWrappedDek: text('master_wrapped_dek'),
+    masterWrappedDekIv: text('master_wrapped_dek_iv'),
+    dekCommitmentMac: text('dek_commitment_mac'),
+    recoveryQuestion: text('recovery_question'),
+    recoverySalt: text('recovery_salt'),
+    recoveryIterations: integer('recovery_iterations'),
+    recoveryProofMac: text('recovery_proof_mac'),
+    recoveryPepperEnc: text('recovery_pepper_enc'),
+    recoveryWrappedDek: text('recovery_wrapped_dek'),
+    recoveryWrappedDekIv: text('recovery_wrapped_dek_iv'),
+    totpEnabled: boolean('totp_enabled').notNull().default(false),
+    totpSecretEnc: text('totp_secret_enc'),
+    totpLastUsedStep: bigint('totp_last_used_step', { mode: 'number' }),
+    version: integer('version').notNull().default(2),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -119,7 +135,50 @@ export const passwordVaultConfigs = pgTable(
       'password_vault_configs_iterations_range',
       sql`${table.kdfIterations} >= 310000 AND ${table.kdfIterations} <= 2000000`
     ),
+    check(
+      'password_vault_configs_recovery_iterations_range',
+      sql`${table.recoveryIterations} IS NULL OR (${table.recoveryIterations} >= 310000 AND ${table.recoveryIterations} <= 2000000)`
+    ),
     check('password_vault_configs_version_positive', sql`${table.version} >= 1`),
+  ]
+);
+
+/**
+ * Short-lived (15 min) server-generated setup/recovery enrollment state (encrypted TOTP seed + recovery pepper).
+ * Consumed atomically when the user completes vault setup, upgrade, or recovery settings update.
+ */
+export const passwordVaultPendingSetups = pgTable('password_vault_pending_setups', {
+  userId: text('user_id').primaryKey(),
+  enrollmentId: uuid('enrollment_id').notNull(),
+  vaultId: uuid('vault_id').notNull(),
+  mode: text('mode').notNull().default('setup'),
+  totpSecretEnc: text('totp_secret_enc').notNull(),
+  recoveryPepperEnc: text('recovery_pepper_enc').notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+/**
+ * Single-use (5 min) recovery grant issued ONLY after passing Google re-auth +
+ * Recovery Question proof MAC + optional Microsoft Authenticator TOTP verification.
+ */
+export const passwordVaultRecoveryGrants = pgTable(
+  'password_vault_recovery_grants',
+  {
+    grantId: uuid('grant_id').defaultRandom().primaryKey(),
+    userId: text('user_id').notNull(),
+    vaultId: uuid('vault_id').notNull(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    usedAt: timestamp('used_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.userId, table.vaultId],
+      foreignColumns: [passwordVaultConfigs.userId, passwordVaultConfigs.vaultId],
+      name: 'fk_password_recovery_grants_vault_epoch',
+    }).onDelete('cascade'),
+    index('idx_password_recovery_grants_user').on(table.userId, table.expiresAt),
   ]
 );
 
@@ -162,4 +221,6 @@ export type MediaStatus = (typeof mediaStatusEnum.enumValues)[number];
 export type MediaCategory = (typeof mediaCategoryEnum.enumValues)[number];
 export type UserQuota = typeof userQuotas.$inferSelect;
 export type PasswordVaultConfig = typeof passwordVaultConfigs.$inferSelect;
+export type PasswordVaultPendingSetup = typeof passwordVaultPendingSetups.$inferSelect;
+export type PasswordVaultRecoveryGrant = typeof passwordVaultRecoveryGrants.$inferSelect;
 export type PasswordEntryRow = typeof passwordEntries.$inferSelect;

@@ -15,7 +15,10 @@ export type RateLimitTier =
   | 'passwordPreAuth'
   | 'passwordRead'
   | 'passwordMutate'
-  | 'passwordReset';
+  | 'passwordReset'
+  | 'passwordRecoveryChallenge'
+  | 'passwordRecoveryDaily'
+  | 'passwordRecoveryComplete';
 
 export interface RateLimitResult {
   allowed: boolean;
@@ -44,6 +47,9 @@ const TIER_CONFIGS: Record<RateLimitTier, TierConfig> = {
   passwordRead: { requests: 60, windowSeconds: 60 },
   passwordMutate: { requests: 30, windowSeconds: 60 },
   passwordReset: { requests: 5, windowSeconds: 900 },
+  passwordRecoveryChallenge: { requests: 5, windowSeconds: 900 },
+  passwordRecoveryDaily: { requests: 15, windowSeconds: 86_400 },
+  passwordRecoveryComplete: { requests: 10, windowSeconds: 900 },
 };
 
 const upstashLimiters = new Map<RateLimitTier, Ratelimit>();

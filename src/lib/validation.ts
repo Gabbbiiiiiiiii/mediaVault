@@ -144,22 +144,158 @@ const base64CiphertextSchema = z
     message: 'Invalid encrypted ciphertext payload',
   });
 
-export const passwordVaultSetupSchema = z
+const base64ProofHashSchema = z
+  .string()
+  .min(40)
+  .max(64)
+  .refine((v) => decodedBase64ByteLength(v) === 32, {
+    message: 'Recovery proof must be a canonical 32-byte base64 hash',
+  });
+
+// AES-256-GCM wrapped 32-byte DEK = 32B ciphertext + 16B GCM auth tag = exact 48 bytes
+const base64WrappedDekSchema = z
+  .string()
+  .min(60)
+  .max(96)
+  .refine((v) => decodedBase64ByteLength(v) === 48, {
+    message: 'Wrapped DEK must be a canonical 48-byte AES-GCM envelope',
+  });
+
+const base64VerifierCiphertextSchema = z
+  .string()
+  .min(24)
+  .max(2048)
+  .refine((v) => decodedBase64ByteLength(v) >= 17, {
+    message: 'Invalid verifier ciphertext',
+  });
+
+const recoveryQuestionSchema = z
+  .string()
+  .trim()
+  .min(5, 'Recovery question must be at least 5 characters')
+  .max(160, 'Recovery question must be at most 160 characters');
+
+const totpCodeSchema = z
+  .string()
+  .trim()
+  .transform((v) => v.replace(/[\s-]+/g, ''))
+  .refine((v) => /^\d{6}$/.test(v), {
+    message: 'Authenticator code must be 6 digits',
+  });
+
+export const passwordSetupInitSchema = z
   .object({
+    mode: z.enum(['setup', 'upgrade', 'update_recovery']).default('setup'),
+  })
+  .strict();
+
+export const passwordVaultSetupV2Schema = z
+  .object({
+    enrollmentId: z.string().uuid(),
     vaultId: z.string().uuid(),
     kdfSalt: base64SaltSchema,
     kdfIterations: z.number().int().min(310_000).max(2_000_000),
     verifierIv: base64IvSchema,
-    verifierCiphertext: z
-      .string()
-      .min(24)
-      .max(2048)
-      .refine((v) => decodedBase64ByteLength(v) >= 17, {
-        message: 'Invalid verifier ciphertext',
-      }),
-    version: z.literal(1),
+    verifierCiphertext: base64VerifierCiphertextSchema,
+    masterWrappedDek: base64WrappedDekSchema,
+    masterWrappedDekIv: base64IvSchema,
+    dekProof: base64ProofHashSchema,
+    recoveryQuestion: recoveryQuestionSchema,
+    recoverySalt: base64SaltSchema,
+    recoveryIterations: z.number().int().min(310_000).max(2_000_000),
+    proofHash: base64ProofHashSchema,
+    recoveryWrappedDek: base64WrappedDekSchema,
+    recoveryWrappedDekIv: base64IvSchema,
+    enableTotp: z.boolean(),
+    totpCode: totpCodeSchema.optional(),
+    version: z.literal(2),
+  })
+  .strict()
+  .refine((d) => !d.enableTotp || Boolean(d.totpCode), {
+    message: 'Enter the 6-digit code from Microsoft Authenticator to enable 2FA recovery',
+  });
+
+// All new Password Vaults MUST be created with v2 recoverable Envelope Encryption
+export const passwordVaultSetupSchema = passwordVaultSetupV2Schema;
+
+export const passwordRecoveryChallengeSchema = z
+  .object({
+    proofHash: base64ProofHashSchema,
+    totpCode: totpCodeSchema.optional(),
   })
   .strict();
+
+export const passwordRecoveryCompleteSchema = z
+  .object({
+    grantId: z.string().uuid(),
+    vaultId: z.string().uuid(),
+    kdfSalt: base64SaltSchema,
+    kdfIterations: z.number().int().min(310_000).max(2_000_000),
+    verifierIv: base64IvSchema,
+    verifierCiphertext: base64VerifierCiphertextSchema,
+    masterWrappedDek: base64WrappedDekSchema,
+    masterWrappedDekIv: base64IvSchema,
+    dekProof: base64ProofHashSchema,
+  })
+  .strict();
+
+export const passwordRecoverySettingsSchema = z
+  .object({
+    enrollmentId: z.string().uuid(),
+    vaultId: z.string().uuid(),
+    dekProof: base64ProofHashSchema,
+    currentTotpCode: totpCodeSchema.optional(),
+    recoveryQuestion: recoveryQuestionSchema,
+    recoverySalt: base64SaltSchema,
+    recoveryIterations: z.number().int().min(310_000).max(2_000_000),
+    proofHash: base64ProofHashSchema,
+    recoveryWrappedDek: base64WrappedDekSchema,
+    recoveryWrappedDekIv: base64IvSchema,
+    enableTotp: z.boolean(),
+    totpCode: totpCodeSchema.optional(),
+  })
+  .strict()
+  .refine((d) => !d.enableTotp || Boolean(d.totpCode), {
+    message: 'Enter the 6-digit code from Microsoft Authenticator to enable 2FA recovery',
+  });
+
+export const passwordVaultUpgradeV2Schema = z
+  .object({
+    enrollmentId: z.string().uuid(),
+    vaultId: z.string().uuid(),
+    kdfSalt: base64SaltSchema,
+    kdfIterations: z.number().int().min(310_000).max(2_000_000),
+    verifierIv: base64IvSchema,
+    verifierCiphertext: base64VerifierCiphertextSchema,
+    masterWrappedDek: base64WrappedDekSchema,
+    masterWrappedDekIv: base64IvSchema,
+    dekProof: base64ProofHashSchema,
+    recoveryQuestion: recoveryQuestionSchema,
+    recoverySalt: base64SaltSchema,
+    recoveryIterations: z.number().int().min(310_000).max(2_000_000),
+    proofHash: base64ProofHashSchema,
+    recoveryWrappedDek: base64WrappedDekSchema,
+    recoveryWrappedDekIv: base64IvSchema,
+    enableTotp: z.boolean(),
+    totpCode: totpCodeSchema.optional(),
+    version: z.literal(2),
+    entries: z
+      .array(
+        z
+          .object({
+            id: z.string().uuid(),
+            iv: base64IvSchema,
+            ciphertext: base64CiphertextSchema,
+            version: z.literal(2),
+          })
+          .strict()
+      )
+      .max(MAX_PASSWORD_ENTRIES_PER_USER),
+  })
+  .strict()
+  .refine((d) => !d.enableTotp || Boolean(d.totpCode), {
+    message: 'Enter the 6-digit code from Microsoft Authenticator to enable 2FA recovery',
+  });
 
 export const passwordEntryCreateSchema = z
   .object({
@@ -167,7 +303,7 @@ export const passwordEntryCreateSchema = z
     vaultId: z.string().uuid(),
     iv: base64IvSchema,
     ciphertext: base64CiphertextSchema,
-    version: z.literal(1),
+    version: z.union([z.literal(1), z.literal(2)]),
   })
   .strict();
 
@@ -176,7 +312,7 @@ export const passwordEntryUpdateSchema = z
     vaultId: z.string().uuid(),
     iv: base64IvSchema,
     ciphertext: base64CiphertextSchema,
-    version: z.literal(1),
+    version: z.union([z.literal(1), z.literal(2)]),
   })
   .strict();
 

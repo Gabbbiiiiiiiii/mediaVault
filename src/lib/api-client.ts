@@ -6,6 +6,7 @@ import type { PublicMediaItem } from './media-handlers';
 import type { QuotaSummary } from './media-repo';
 import type {
   PublicEncryptedPasswordEntry,
+  PublicRecoveryMeta,
   PublicVaultConfig,
 } from './password-handlers';
 import type { MediaAction } from './validation';
@@ -283,14 +284,163 @@ export async function fetchPasswordVault(
   return parseApiResponse(res);
 }
 
-export async function setupPasswordVault(
+export async function initPasswordVaultSetup(
   user: User,
-  config: PublicVaultConfig
+  mode: 'setup' | 'upgrade' | 'update_recovery' = 'setup',
+  forceRefreshToken = false
+): Promise<{
+  enrollmentId: string;
+  vaultId: string;
+  recoveryPepper: string;
+  totpSecretBase32: string;
+  otpauthUri: string;
+  expiresInSeconds: number;
+}> {
+  const res = await fetch('/api/passwords/setup/init', {
+    method: 'POST',
+    headers: await authHeaders(user, true, forceRefreshToken),
+    body: JSON.stringify({ mode }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function setupPasswordVaultV2(
+  user: User,
+  payload: {
+    enrollmentId: string;
+    vaultId: string;
+    kdfSalt: string;
+    kdfIterations: number;
+    verifierIv: string;
+    verifierCiphertext: string;
+    masterWrappedDek: string;
+    masterWrappedDekIv: string;
+    dekProof: string;
+    recoveryQuestion: string;
+    recoverySalt: string;
+    recoveryIterations: number;
+    proofHash: string;
+    recoveryWrappedDek: string;
+    recoveryWrappedDekIv: string;
+    enableTotp: boolean;
+    totpCode?: string;
+    version: 2;
+  }
 ): Promise<{ configured: boolean; config: PublicVaultConfig }> {
   const res = await fetch('/api/passwords/setup', {
     method: 'POST',
     headers: await authHeaders(user, true),
-    body: JSON.stringify(config),
+    body: JSON.stringify(payload),
+  });
+  return parseApiResponse(res);
+}
+
+export async function fetchPasswordRecoveryMeta(user: User): Promise<PublicRecoveryMeta> {
+  const res = await fetch('/api/passwords/recovery/meta', {
+    method: 'GET',
+    headers: await authHeaders(user),
+  });
+  return parseApiResponse(res);
+}
+
+export async function submitPasswordRecoveryChallenge(
+  user: User,
+  payload: { proofHash: string; totpCode?: string },
+  forceRefreshToken = false
+): Promise<{
+  grantId: string;
+  vaultId: string;
+  recoveryPepper: string;
+  recoveryWrappedDek: string;
+  recoveryWrappedDekIv: string;
+  expiresInSeconds: number;
+}> {
+  const res = await fetch('/api/passwords/recovery/challenge', {
+    method: 'POST',
+    headers: await authHeaders(user, true, forceRefreshToken),
+    body: JSON.stringify(payload),
+  });
+  return parseApiResponse(res);
+}
+
+export async function completePasswordRecovery(
+  user: User,
+  payload: {
+    grantId: string;
+    vaultId: string;
+    kdfSalt: string;
+    kdfIterations: number;
+    verifierIv: string;
+    verifierCiphertext: string;
+    masterWrappedDek: string;
+    masterWrappedDekIv: string;
+    dekProof: string;
+  },
+  forceRefreshToken = false
+): Promise<{ recovered: boolean; config: PublicVaultConfig }> {
+  const res = await fetch('/api/passwords/recovery/complete', {
+    method: 'POST',
+    headers: await authHeaders(user, true, forceRefreshToken),
+    body: JSON.stringify(payload),
+  });
+  return parseApiResponse(res);
+}
+
+export async function updatePasswordRecoverySettings(
+  user: User,
+  payload: {
+    enrollmentId: string;
+    vaultId: string;
+    dekProof: string;
+    currentTotpCode?: string;
+    recoveryQuestion: string;
+    recoverySalt: string;
+    recoveryIterations: number;
+    proofHash: string;
+    recoveryWrappedDek: string;
+    recoveryWrappedDekIv: string;
+    enableTotp: boolean;
+    totpCode?: string;
+  },
+  forceRefreshToken = false
+): Promise<{ updated: boolean; config: PublicVaultConfig }> {
+  const res = await fetch('/api/passwords/recovery/settings', {
+    method: 'POST',
+    headers: await authHeaders(user, true, forceRefreshToken),
+    body: JSON.stringify(payload),
+  });
+  return parseApiResponse(res);
+}
+
+export async function upgradePasswordVaultV1ToV2(
+  user: User,
+  payload: {
+    enrollmentId: string;
+    vaultId: string;
+    kdfSalt: string;
+    kdfIterations: number;
+    verifierIv: string;
+    verifierCiphertext: string;
+    masterWrappedDek: string;
+    masterWrappedDekIv: string;
+    dekProof: string;
+    recoveryQuestion: string;
+    recoverySalt: string;
+    recoveryIterations: number;
+    proofHash: string;
+    recoveryWrappedDek: string;
+    recoveryWrappedDekIv: string;
+    enableTotp: boolean;
+    totpCode?: string;
+    version: 2;
+    entries: Array<{ id: string; iv: string; ciphertext: string; version: 2 }>;
+  },
+  forceRefreshToken = false
+): Promise<{ upgraded: boolean; config: PublicVaultConfig }> {
+  const res = await fetch('/api/passwords/upgrade', {
+    method: 'POST',
+    headers: await authHeaders(user, true, forceRefreshToken),
+    body: JSON.stringify(payload),
   });
   return parseApiResponse(res);
 }

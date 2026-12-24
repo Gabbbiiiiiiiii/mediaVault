@@ -1,16 +1,25 @@
-import { and, desc, eq, lt, or, sql } from 'drizzle-orm';
+import { and, desc, eq, isNull, lt, or, sql } from 'drizzle-orm';
 import { getDb, type VaultDatabase } from '@/db';
 import {
   passwordEntries,
   passwordVaultConfigs,
+  passwordVaultPendingSetups,
+  passwordVaultRecoveryGrants,
   type PasswordEntryRow,
   type PasswordVaultConfig,
+  type PasswordVaultPendingSetup,
 } from '@/db/schema';
 import {
   MAX_PASSWORD_ENTRIES_PER_USER,
   MAX_PASSWORD_PAGE_SIZE,
   type PasswordCursor,
 } from './validation';
+import {
+  decryptServerSecret,
+  verifyDekCommitmentMac,
+  verifyRecoveryProofMac,
+  verifyTotpCode,
+} from './vault-recovery-server';
 
 export class VaultAlreadyConfiguredError extends Error {
   constructor() {
@@ -26,10 +35,63 @@ export class VaultNotConfiguredError extends Error {
   }
 }
 
+export class VaultNotRecoverableError extends Error {
+  constructor() {
+    super('This legacy v1 vault does not have non-destructive recovery enabled.');
+    this.name = 'VaultNotRecoverableError';
+  }
+}
+
 export class VaultEpochMismatchError extends Error {
   constructor() {
-    super('Password vault was reset on another session. Please lock and unlock again.');
+    super('Password vault was reset or updated on another session. Please refresh and try again.');
     this.name = 'VaultEpochMismatchError';
+  }
+}
+
+export class PendingSetupExpiredError extends Error {
+  constructor() {
+    super('Vault setup session expired or was superseded. Please refresh and try again.');
+    this.name = 'PendingSetupExpiredError';
+  }
+}
+
+export class InvalidTotpSetupError extends Error {
+  constructor(
+    message = 'The 6-digit Microsoft Authenticator code did not match. Check the code and try again.'
+  ) {
+    super(message);
+    this.name = 'InvalidTotpSetupError';
+  }
+}
+
+export class InvalidRecoveryVerificationError extends Error {
+  readonly totpRequired: boolean;
+
+  constructor(totpRequired: boolean) {
+    super(
+      totpRequired
+        ? 'Verification failed. Check your recovery answer and 6-digit Microsoft Authenticator code.'
+        : 'Verification failed. Check your recovery answer and try again.'
+    );
+    this.name = 'InvalidRecoveryVerificationError';
+    this.totpRequired = totpRequired;
+  }
+}
+
+export class InvalidVaultProofError extends Error {
+  constructor(
+    message = 'Could not verify vault ownership proof. Confirm your current Master Passphrase and authenticator code.'
+  ) {
+    super(message);
+    this.name = 'InvalidVaultProofError';
+  }
+}
+
+export class RecoveryGrantInvalidError extends Error {
+  constructor() {
+    super('Recovery session expired or already used. Please verify again.');
+    this.name = 'RecoveryGrantInvalidError';
   }
 }
 
@@ -54,13 +116,76 @@ export class PasswordLimitExceededError extends Error {
   }
 }
 
-export interface PasswordVaultSetupInput {
+export type SetupMode = 'setup' | 'upgrade' | 'update_recovery';
+
+export interface PasswordVaultSetupInputV2 {
+  enrollmentId: string;
   vaultId: string;
   kdfSalt: string;
   kdfIterations: number;
   verifierIv: string;
   verifierCiphertext: string;
-  version: number;
+  masterWrappedDek: string;
+  masterWrappedDekIv: string;
+  dekCommitmentMac: string;
+  recoveryQuestion: string;
+  recoverySalt: string;
+  recoveryIterations: number;
+  recoveryProofMac: string;
+  recoveryWrappedDek: string;
+  recoveryWrappedDekIv: string;
+  enableTotp: boolean;
+  totpCode?: string;
+  version: 2;
+}
+
+export interface RecoveryChallengeInput {
+  proofHash: string;
+  totpCode?: string;
+  now: Date;
+  grantExpiresAt: Date;
+}
+
+export interface RecoveryChallengeOutput {
+  grantId: string;
+  vaultId: string;
+  recoveryPepper: string;
+  recoveryWrappedDek: string;
+  recoveryWrappedDekIv: string;
+}
+
+export interface MasterEnvelopeUpdateInput {
+  kdfSalt: string;
+  kdfIterations: number;
+  verifierIv: string;
+  verifierCiphertext: string;
+  masterWrappedDek: string;
+  masterWrappedDekIv: string;
+  dekProof: string;
+  now: Date;
+}
+
+export interface RecoverySettingsUpdateInput {
+  enrollmentId: string;
+  vaultId: string;
+  dekProof: string;
+  currentTotpCode?: string;
+  recoveryQuestion: string;
+  recoverySalt: string;
+  recoveryIterations: number;
+  recoveryProofMac: string;
+  recoveryWrappedDek: string;
+  recoveryWrappedDekIv: string;
+  enableTotp: boolean;
+  totpCode?: string;
+  now: Date;
+}
+
+export interface ReencryptedEntryInput {
+  id: string;
+  iv: string;
+  ciphertext: string;
+  version: 2;
 }
 
 export interface PasswordEntryCreateInput {
@@ -86,13 +211,47 @@ export interface PasswordVaultSnapshot {
 }
 
 export interface PasswordRepository {
+  getVaultConfig(userId: string): Promise<PasswordVaultConfig | null>;
   getVaultSnapshot(
     userId: string,
     opts?: { limit?: number; cursor?: PasswordCursor | null }
   ): Promise<PasswordVaultSnapshot>;
-  createVaultConfig(
+  upsertPendingSetup(
     userId: string,
-    input: PasswordVaultSetupInput
+    input: {
+      enrollmentId: string;
+      vaultId: string;
+      mode: SetupMode;
+      totpSecretEnc: string;
+      recoveryPepperEnc: string;
+      expiresAt: Date;
+      now: Date;
+    }
+  ): Promise<PasswordVaultPendingSetup>;
+  createVaultConfigV2(
+    userId: string,
+    input: PasswordVaultSetupInputV2,
+    now: Date
+  ): Promise<PasswordVaultConfig>;
+  executeRecoveryChallenge(
+    userId: string,
+    input: RecoveryChallengeInput
+  ): Promise<RecoveryChallengeOutput>;
+  completeRecoveryMasterRotation(
+    userId: string,
+    grantId: string,
+    vaultId: string,
+    input: MasterEnvelopeUpdateInput
+  ): Promise<PasswordVaultConfig>;
+  updateRecoverySettings(
+    userId: string,
+    input: RecoverySettingsUpdateInput
+  ): Promise<PasswordVaultConfig>;
+  upgradeVaultV1ToV2(
+    userId: string,
+    input: PasswordVaultSetupInputV2,
+    entries: ReencryptedEntryInput[],
+    now: Date
   ): Promise<PasswordVaultConfig>;
   resetVault(userId: string): Promise<void>;
   createEntry(userId: string, input: PasswordEntryCreateInput): Promise<PasswordEntryRow>;
@@ -123,15 +282,48 @@ function getPgErrorInfo(err: unknown): { code?: string; constraint?: string } {
   return {};
 }
 
+function verifyPendingTotp(
+  totpSecretEnc: string,
+  totpCode: string | undefined,
+  ctx: { userId: string; vaultId: string; nowMs: number }
+): number {
+  const secretBytes = decryptServerSecret(totpSecretEnc, {
+    userId: ctx.userId,
+    vaultId: ctx.vaultId,
+    purpose: 'totp',
+  });
+  try {
+    const check = verifyTotpCode(secretBytes, totpCode ?? '', null, ctx.nowMs);
+    if (!check.valid) {
+      throw new InvalidTotpSetupError();
+    }
+    return check.matchedStep;
+  } finally {
+    secretBytes.fill(0);
+  }
+}
+
 /**
  * Strictly owner-scoped repository for zero-knowledge encrypted Password Vault records.
- * Every read, insert, update, delete, and reset binds `user_id = userId` from a verified Firebase token
- * and serializes mutations against `password_vault_configs FOR UPDATE` with composite FK cascade integrity.
+ * Every verification, pending-setup consumption, recovery challenge, master rotation, upgrade,
+ * and entry write executes atomically inside `FOR UPDATE` transactions keyed on verified `userId`.
  */
 export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordRepository {
   return {
+    async getVaultConfig(userId) {
+      const [row] = await db
+        .select()
+        .from(passwordVaultConfigs)
+        .where(eq(passwordVaultConfigs.userId, userId))
+        .limit(1);
+      return row ?? null;
+    },
+
     async getVaultSnapshot(userId, opts) {
-      const limit = Math.max(0, Math.min(MAX_PASSWORD_PAGE_SIZE, opts?.limit ?? MAX_PASSWORD_PAGE_SIZE));
+      const limit = Math.max(
+        0,
+        Math.min(MAX_PASSWORD_PAGE_SIZE, opts?.limit ?? MAX_PASSWORD_PAGE_SIZE)
+      );
       const cursor = opts?.cursor ?? null;
 
       return db.transaction(
@@ -199,37 +391,628 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
       );
     },
 
-    async createVaultConfig(userId, input) {
-      const now = new Date();
-      const [inserted] = await db
-        .insert(passwordVaultConfigs)
+    async upsertPendingSetup(userId, input) {
+      const [row] = await db
+        .insert(passwordVaultPendingSetups)
         .values({
           userId,
+          enrollmentId: input.enrollmentId,
           vaultId: input.vaultId,
-          kdfSalt: input.kdfSalt,
-          kdfIterations: input.kdfIterations,
-          verifierIv: input.verifierIv,
-          verifierCiphertext: input.verifierCiphertext,
-          version: input.version,
-          createdAt: now,
-          updatedAt: now,
+          mode: input.mode,
+          totpSecretEnc: input.totpSecretEnc,
+          recoveryPepperEnc: input.recoveryPepperEnc,
+          expiresAt: input.expiresAt,
+          createdAt: input.now,
         })
-        .onConflictDoNothing({ target: passwordVaultConfigs.userId })
+        .onConflictDoUpdate({
+          target: passwordVaultPendingSetups.userId,
+          set: {
+            enrollmentId: input.enrollmentId,
+            vaultId: input.vaultId,
+            mode: input.mode,
+            totpSecretEnc: input.totpSecretEnc,
+            recoveryPepperEnc: input.recoveryPepperEnc,
+            expiresAt: input.expiresAt,
+            createdAt: input.now,
+          },
+        })
         .returning();
 
-      if (!inserted) {
-        throw new VaultAlreadyConfiguredError();
+      if (!row) {
+        throw new Error('Failed to store pending vault setup');
       }
-      return inserted;
+      return row;
+    },
+
+    async createVaultConfigV2(userId, input, now) {
+      return db.transaction(async (tx) => {
+        // Lock & verify pending setup inside the transaction BEFORE consuming it
+        // (so a typo in the 6-digit TOTP code rolls back cleanly without destroying the enrollment!)
+        const pendingLock = await tx.execute<{
+          enrollment_id: string;
+          vault_id: string;
+          mode: string;
+          totp_secret_enc: string;
+          recovery_pepper_enc: string;
+          expires_at: Date | string;
+        }>(
+          sql`SELECT enrollment_id, vault_id, mode, totp_secret_enc, recovery_pepper_enc, expires_at
+              FROM password_vault_pending_setups
+              WHERE user_id = ${userId}
+              FOR UPDATE`
+        );
+        const pending = pendingLock.rows[0];
+        if (
+          !pending ||
+          pending.enrollment_id !== input.enrollmentId ||
+          pending.vault_id !== input.vaultId ||
+          pending.mode !== 'setup' ||
+          new Date(pending.expires_at).getTime() <= now.getTime()
+        ) {
+          throw new PendingSetupExpiredError();
+        }
+
+        let totpSecretEnc: string | null = null;
+        let totpLastUsedStep: number | null = null;
+        if (input.enableTotp) {
+          totpLastUsedStep = verifyPendingTotp(pending.totp_secret_enc, input.totpCode, {
+            userId,
+            vaultId: input.vaultId,
+            nowMs: now.getTime(),
+          });
+          totpSecretEnc = pending.totp_secret_enc;
+        }
+
+        const [inserted] = await tx
+          .insert(passwordVaultConfigs)
+          .values({
+            userId,
+            vaultId: input.vaultId,
+            kdfSalt: input.kdfSalt,
+            kdfIterations: input.kdfIterations,
+            verifierIv: input.verifierIv,
+            verifierCiphertext: input.verifierCiphertext,
+            masterWrappedDek: input.masterWrappedDek,
+            masterWrappedDekIv: input.masterWrappedDekIv,
+            dekCommitmentMac: input.dekCommitmentMac,
+            recoveryQuestion: input.recoveryQuestion,
+            recoverySalt: input.recoverySalt,
+            recoveryIterations: input.recoveryIterations,
+            recoveryProofMac: input.recoveryProofMac,
+            recoveryPepperEnc: pending.recovery_pepper_enc,
+            recoveryWrappedDek: input.recoveryWrappedDek,
+            recoveryWrappedDekIv: input.recoveryWrappedDekIv,
+            totpEnabled: input.enableTotp,
+            totpSecretEnc,
+            totpLastUsedStep,
+            version: 2,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .onConflictDoNothing({ target: passwordVaultConfigs.userId })
+          .returning();
+
+        if (!inserted) {
+          throw new VaultAlreadyConfiguredError();
+        }
+
+        await tx
+          .delete(passwordVaultPendingSetups)
+          .where(
+            and(
+              eq(passwordVaultPendingSetups.userId, userId),
+              eq(passwordVaultPendingSetups.enrollmentId, input.enrollmentId)
+            )
+          );
+
+        return inserted;
+      });
+    },
+
+    async executeRecoveryChallenge(userId, input) {
+      return db.transaction(async (tx) => {
+        // Lock the authoritative vault config row FOR UPDATE so concurrent TOTP enabling or
+        // recovery question rotation can NEVER be raced or bypassed.
+        const lock = await tx.execute<{
+          user_id: string;
+          vault_id: string;
+          version: number;
+          recovery_proof_mac: string | null;
+          recovery_pepper_enc: string | null;
+          recovery_wrapped_dek: string | null;
+          recovery_wrapped_dek_iv: string | null;
+          totp_enabled: boolean;
+          totp_secret_enc: string | null;
+          totp_last_used_step: string | number | null;
+        }>(
+          sql`SELECT user_id, vault_id, version, recovery_proof_mac, recovery_pepper_enc,
+                     recovery_wrapped_dek, recovery_wrapped_dek_iv, totp_enabled,
+                     totp_secret_enc, totp_last_used_step
+              FROM password_vault_configs
+              WHERE user_id = ${userId}
+              FOR UPDATE`
+        );
+        const cfg = lock.rows[0];
+        if (!cfg) {
+          throw new VaultNotConfiguredError();
+        }
+        if (
+          cfg.version < 2 ||
+          !cfg.recovery_proof_mac ||
+          !cfg.recovery_pepper_enc ||
+          !cfg.recovery_wrapped_dek ||
+          !cfg.recovery_wrapped_dek_iv
+        ) {
+          throw new VaultNotRecoverableError();
+        }
+
+        let matchedTotpStep: number | null = null;
+        let totpOk = true;
+        if (cfg.totp_enabled) {
+          if (!cfg.totp_secret_enc || !input.totpCode) {
+            totpOk = false;
+          } else {
+            const secretBytes = decryptServerSecret(cfg.totp_secret_enc, {
+              userId,
+              vaultId: cfg.vault_id,
+              purpose: 'totp',
+            });
+            try {
+              const prevStep =
+                cfg.totp_last_used_step === null ? null : Number(cfg.totp_last_used_step);
+              const check = verifyTotpCode(
+                secretBytes,
+                input.totpCode,
+                prevStep,
+                input.now.getTime()
+              );
+              if (!check.valid) {
+                totpOk = false;
+              } else {
+                matchedTotpStep = check.matchedStep;
+              }
+            } finally {
+              secretBytes.fill(0);
+            }
+          }
+        }
+
+        // Always verify proof MAC regardless of TOTP outcome to avoid timing/factor oracle
+        const proofOk = verifyRecoveryProofMac(input.proofHash, cfg.recovery_proof_mac, {
+          userId,
+          vaultId: cfg.vault_id,
+        });
+
+        if (!totpOk || !proofOk) {
+          throw new InvalidRecoveryVerificationError(Boolean(cfg.totp_enabled));
+        }
+
+        if (matchedTotpStep !== null) {
+          await tx
+            .update(passwordVaultConfigs)
+            .set({ totpLastUsedStep: matchedTotpStep })
+            .where(eq(passwordVaultConfigs.userId, userId));
+        }
+
+        await tx
+          .delete(passwordVaultRecoveryGrants)
+          .where(eq(passwordVaultRecoveryGrants.userId, userId));
+
+        const [grant] = await tx
+          .insert(passwordVaultRecoveryGrants)
+          .values({
+            userId,
+            vaultId: cfg.vault_id,
+            expiresAt: input.grantExpiresAt,
+            createdAt: input.now,
+          })
+          .returning({ grantId: passwordVaultRecoveryGrants.grantId });
+
+        if (!grant) {
+          throw new Error('Failed to issue recovery grant');
+        }
+
+        const pepperBuf = decryptServerSecret(cfg.recovery_pepper_enc, {
+          userId,
+          vaultId: cfg.vault_id,
+          purpose: 'pepper',
+        });
+        let recoveryPepper: string;
+        try {
+          recoveryPepper = pepperBuf.toString('base64');
+        } finally {
+          pepperBuf.fill(0);
+        }
+
+        return {
+          grantId: grant.grantId,
+          vaultId: cfg.vault_id,
+          recoveryPepper,
+          recoveryWrappedDek: cfg.recovery_wrapped_dek,
+          recoveryWrappedDekIv: cfg.recovery_wrapped_dek_iv,
+        };
+      });
+    },
+
+    async completeRecoveryMasterRotation(userId, grantId, vaultId, input) {
+      return db.transaction(async (tx) => {
+        const lock = await tx.execute<{
+          user_id: string;
+          vault_id: string;
+          version: number;
+          verifier_iv: string;
+          dek_commitment_mac: string | null;
+        }>(
+          sql`SELECT user_id, vault_id, version, verifier_iv, dek_commitment_mac
+              FROM password_vault_configs
+              WHERE user_id = ${userId}
+              FOR UPDATE`
+        );
+        const cfg = lock.rows[0];
+        if (!cfg) {
+          throw new VaultNotConfiguredError();
+        }
+        if (cfg.vault_id !== vaultId || cfg.version !== 2) {
+          throw new VaultEpochMismatchError();
+        }
+
+        // 1. Atomically consume single-use, owner-scoped, unexpired recovery grant FIRST
+        const consumed = await tx
+          .update(passwordVaultRecoveryGrants)
+          .set({ usedAt: input.now })
+          .where(
+            and(
+              eq(passwordVaultRecoveryGrants.grantId, grantId),
+              eq(passwordVaultRecoveryGrants.userId, userId),
+              eq(passwordVaultRecoveryGrants.vaultId, vaultId),
+              isNull(passwordVaultRecoveryGrants.usedAt),
+              sql`${passwordVaultRecoveryGrants.expiresAt} > ${input.now}`
+            )
+          )
+          .returning({ grantId: passwordVaultRecoveryGrants.grantId });
+
+        if (consumed.length === 0) {
+          throw new RecoveryGrantInvalidError();
+        }
+
+        // 2. Verify caller actually unwrapped the genuine Vault DEK (rolls back grant if invalid)
+        if (
+          !cfg.dek_commitment_mac ||
+          !verifyDekCommitmentMac(input.dekProof, cfg.dek_commitment_mac, { userId, vaultId })
+        ) {
+          throw new InvalidVaultProofError();
+        }
+
+        // 3. Reject AES-GCM IV reuse under the active DEK (rolls back grant if invalid)
+        if (input.verifierIv === cfg.verifier_iv) {
+          throw new IvReuseError();
+        }
+        const collidingEntry = await tx
+          .select({ id: passwordEntries.id })
+          .from(passwordEntries)
+          .where(
+            and(
+              eq(passwordEntries.userId, userId),
+              eq(passwordEntries.iv, input.verifierIv)
+            )
+          )
+          .limit(1);
+        if (collidingEntry.length > 0) {
+          throw new IvReuseError();
+        }
+
+        // Rotate ONLY the Master Passphrase envelope + verifier — NEVER delete password_entries!
+        const [updated] = await tx
+          .update(passwordVaultConfigs)
+          .set({
+            kdfSalt: input.kdfSalt,
+            kdfIterations: input.kdfIterations,
+            verifierIv: input.verifierIv,
+            verifierCiphertext: input.verifierCiphertext,
+            masterWrappedDek: input.masterWrappedDek,
+            masterWrappedDekIv: input.masterWrappedDekIv,
+            updatedAt: input.now,
+          })
+          .where(eq(passwordVaultConfigs.userId, userId))
+          .returning();
+
+        if (!updated) {
+          throw new VaultNotConfiguredError();
+        }
+        return updated;
+      });
+    },
+
+    async updateRecoverySettings(userId, input) {
+      return db.transaction(async (tx) => {
+        const lock = await tx.execute<{
+          user_id: string;
+          vault_id: string;
+          version: number;
+          dek_commitment_mac: string | null;
+          totp_enabled: boolean;
+          totp_secret_enc: string | null;
+          totp_last_used_step: string | number | null;
+        }>(
+          sql`SELECT user_id, vault_id, version, dek_commitment_mac,
+                     totp_enabled, totp_secret_enc, totp_last_used_step
+              FROM password_vault_configs
+              WHERE user_id = ${userId}
+              FOR UPDATE`
+        );
+        const cfg = lock.rows[0];
+        if (!cfg) {
+          throw new VaultNotConfiguredError();
+        }
+        if (cfg.vault_id !== input.vaultId || cfg.version !== 2) {
+          throw new VaultEpochMismatchError();
+        }
+
+        // 1. Require genuine Vault DEK ownership proof (blocks locked-vault recovery sabotage)
+        if (
+          !cfg.dek_commitment_mac ||
+          !verifyDekCommitmentMac(input.dekProof, cfg.dek_commitment_mac, {
+            userId,
+            vaultId: input.vaultId,
+          })
+        ) {
+          throw new InvalidVaultProofError();
+        }
+
+        // 2. If Microsoft Authenticator 2FA is ALREADY enabled, require current valid 6-digit code
+        //    so a compromised Google session cannot silently disable or overwrite existing 2FA
+        if (cfg.totp_enabled) {
+          if (!cfg.totp_secret_enc || !input.currentTotpCode) {
+            throw new InvalidVaultProofError(
+              'Enter your current 6-digit Microsoft Authenticator code to change recovery or 2FA settings.'
+            );
+          }
+          const existingSecret = decryptServerSecret(cfg.totp_secret_enc, {
+            userId,
+            vaultId: input.vaultId,
+            purpose: 'totp',
+          });
+          try {
+            const prevStep =
+              cfg.totp_last_used_step === null ? null : Number(cfg.totp_last_used_step);
+            const curCheck = verifyTotpCode(
+              existingSecret,
+              input.currentTotpCode,
+              prevStep,
+              input.now.getTime()
+            );
+            if (!curCheck.valid) {
+              throw new InvalidVaultProofError(
+                'Your current 6-digit Microsoft Authenticator code did not match.'
+              );
+            }
+          } finally {
+            existingSecret.fill(0);
+          }
+        }
+
+        // 3. Lock & verify matching pending enrollment (by enrollmentId + vaultId + mode)
+        const pendingLock = await tx.execute<{
+          enrollment_id: string;
+          vault_id: string;
+          mode: string;
+          totp_secret_enc: string;
+          recovery_pepper_enc: string;
+          expires_at: Date | string;
+        }>(
+          sql`SELECT enrollment_id, vault_id, mode, totp_secret_enc, recovery_pepper_enc, expires_at
+              FROM password_vault_pending_setups
+              WHERE user_id = ${userId}
+              FOR UPDATE`
+        );
+        const pending = pendingLock.rows[0];
+        if (
+          !pending ||
+          pending.enrollment_id !== input.enrollmentId ||
+          pending.vault_id !== input.vaultId ||
+          pending.mode !== 'update_recovery' ||
+          new Date(pending.expires_at).getTime() <= input.now.getTime()
+        ) {
+          throw new PendingSetupExpiredError();
+        }
+
+        let newTotpSecretEnc: string | null = null;
+        let newTotpLastUsedStep: number | null = null;
+        if (input.enableTotp) {
+          newTotpLastUsedStep = verifyPendingTotp(pending.totp_secret_enc, input.totpCode, {
+            userId,
+            vaultId: input.vaultId,
+            nowMs: input.now.getTime(),
+          });
+          newTotpSecretEnc = pending.totp_secret_enc;
+        }
+
+        await tx
+          .delete(passwordVaultPendingSetups)
+          .where(
+            and(
+              eq(passwordVaultPendingSetups.userId, userId),
+              eq(passwordVaultPendingSetups.enrollmentId, input.enrollmentId)
+            )
+          );
+        await tx
+          .delete(passwordVaultRecoveryGrants)
+          .where(eq(passwordVaultRecoveryGrants.userId, userId));
+
+        const [updated] = await tx
+          .update(passwordVaultConfigs)
+          .set({
+            recoveryQuestion: input.recoveryQuestion,
+            recoverySalt: input.recoverySalt,
+            recoveryIterations: input.recoveryIterations,
+            recoveryProofMac: input.recoveryProofMac,
+            recoveryPepperEnc: pending.recovery_pepper_enc,
+            recoveryWrappedDek: input.recoveryWrappedDek,
+            recoveryWrappedDekIv: input.recoveryWrappedDekIv,
+            totpEnabled: input.enableTotp,
+            totpSecretEnc: newTotpSecretEnc,
+            totpLastUsedStep: newTotpLastUsedStep,
+            updatedAt: input.now,
+          })
+          .where(eq(passwordVaultConfigs.userId, userId))
+          .returning();
+
+        if (!updated) {
+          throw new VaultNotConfiguredError();
+        }
+        return updated;
+      });
+    },
+
+    async upgradeVaultV1ToV2(userId, input, entries, now) {
+      return db.transaction(async (tx) => {
+        const lock = await tx.execute<{ user_id: string; vault_id: string; version: number }>(
+          sql`SELECT user_id, vault_id, version FROM password_vault_configs WHERE user_id = ${userId} FOR UPDATE`
+        );
+        const cfg = lock.rows[0];
+        if (!cfg) {
+          throw new VaultNotConfiguredError();
+        }
+        if (cfg.vault_id !== input.vaultId) {
+          throw new VaultEpochMismatchError();
+        }
+        if (cfg.version !== 1) {
+          throw new VaultAlreadyConfiguredError();
+        }
+
+        const pendingLock = await tx.execute<{
+          enrollment_id: string;
+          vault_id: string;
+          mode: string;
+          totp_secret_enc: string;
+          recovery_pepper_enc: string;
+          expires_at: Date | string;
+        }>(
+          sql`SELECT enrollment_id, vault_id, mode, totp_secret_enc, recovery_pepper_enc, expires_at
+              FROM password_vault_pending_setups
+              WHERE user_id = ${userId}
+              FOR UPDATE`
+        );
+        const pending = pendingLock.rows[0];
+        if (
+          !pending ||
+          pending.enrollment_id !== input.enrollmentId ||
+          pending.vault_id !== input.vaultId ||
+          pending.mode !== 'upgrade' ||
+          new Date(pending.expires_at).getTime() <= now.getTime()
+        ) {
+          throw new PendingSetupExpiredError();
+        }
+
+        let totpSecretEnc: string | null = null;
+        let totpLastUsedStep: number | null = null;
+        if (input.enableTotp) {
+          totpLastUsedStep = verifyPendingTotp(pending.totp_secret_enc, input.totpCode, {
+            userId,
+            vaultId: input.vaultId,
+            nowMs: now.getTime(),
+          });
+          totpSecretEnc = pending.totp_secret_enc;
+        }
+
+        // Verify caller provided re-encrypted ciphertexts for every existing entry with unique IVs
+        const existingRows = await tx
+          .select({ id: passwordEntries.id })
+          .from(passwordEntries)
+          .where(
+            and(
+              eq(passwordEntries.userId, userId),
+              eq(passwordEntries.vaultId, input.vaultId)
+            )
+          );
+        const existingIds = new Set(existingRows.map((r) => r.id));
+        const incomingIds = new Set(entries.map((e) => e.id));
+        if (existingIds.size !== incomingIds.size || entries.length !== existingIds.size) {
+          throw new VaultEpochMismatchError();
+        }
+        const seenIvs = new Set<string>([input.verifierIv]);
+        for (const entry of entries) {
+          if (!existingIds.has(entry.id)) {
+            throw new VaultEpochMismatchError();
+          }
+          if (seenIvs.has(entry.iv)) {
+            throw new IvReuseError();
+          }
+          seenIvs.add(entry.iv);
+        }
+
+        // Single batched parameterized SQL UPDATE preserving each entry's original updated_at sort order
+        if (entries.length > 0) {
+          try {
+            const valuesSql = sql.join(
+              entries.map((e) => sql`(${e.id}::uuid, ${e.iv}::text, ${e.ciphertext}::text)`),
+              sql`, `
+            );
+            await tx.execute(
+              sql`UPDATE password_entries AS e
+                  SET iv = v.iv, ciphertext = v.ciphertext, version = 2
+                  FROM (VALUES ${valuesSql}) AS v(id, iv, ciphertext)
+                  WHERE e.id = v.id AND e.user_id = ${userId} AND e.vault_id = ${input.vaultId}`
+            );
+          } catch (err) {
+            const pg = getPgErrorInfo(err);
+            if (pg.code === '23505') {
+              throw new IvReuseError();
+            }
+            throw err;
+          }
+        }
+
+        await tx
+          .delete(passwordVaultPendingSetups)
+          .where(
+            and(
+              eq(passwordVaultPendingSetups.userId, userId),
+              eq(passwordVaultPendingSetups.enrollmentId, input.enrollmentId)
+            )
+          );
+
+        const [updated] = await tx
+          .update(passwordVaultConfigs)
+          .set({
+            kdfSalt: input.kdfSalt,
+            kdfIterations: input.kdfIterations,
+            verifierIv: input.verifierIv,
+            verifierCiphertext: input.verifierCiphertext,
+            masterWrappedDek: input.masterWrappedDek,
+            masterWrappedDekIv: input.masterWrappedDekIv,
+            dekCommitmentMac: input.dekCommitmentMac,
+            recoveryQuestion: input.recoveryQuestion,
+            recoverySalt: input.recoverySalt,
+            recoveryIterations: input.recoveryIterations,
+            recoveryProofMac: input.recoveryProofMac,
+            recoveryPepperEnc: pending.recovery_pepper_enc,
+            recoveryWrappedDek: input.recoveryWrappedDek,
+            recoveryWrappedDekIv: input.recoveryWrappedDekIv,
+            totpEnabled: input.enableTotp,
+            totpSecretEnc,
+            totpLastUsedStep,
+            version: 2,
+            updatedAt: now,
+          })
+          .where(eq(passwordVaultConfigs.userId, userId))
+          .returning();
+
+        if (!updated) {
+          throw new VaultNotConfiguredError();
+        }
+        return updated;
+      });
     },
 
     async resetVault(userId) {
       await db.transaction(async (tx) => {
-        // Lock the config row FIRST so concurrent createEntry/updateEntry transactions serialize cleanly.
-        // Deleting password_vault_configs cascades atomically to password_entries via composite FK.
         await tx.execute(
           sql`SELECT user_id FROM password_vault_configs WHERE user_id = ${userId} FOR UPDATE`
         );
+        await tx
+          .delete(passwordVaultPendingSetups)
+          .where(eq(passwordVaultPendingSetups.userId, userId));
         await tx.delete(passwordVaultConfigs).where(eq(passwordVaultConfigs.userId, userId));
       });
     },
@@ -240,14 +1023,15 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
           user_id: string;
           vault_id: string;
           verifier_iv: string;
+          version: number;
         }>(
-          sql`SELECT user_id, vault_id, verifier_iv FROM password_vault_configs WHERE user_id = ${userId} FOR UPDATE`
+          sql`SELECT user_id, vault_id, verifier_iv, version FROM password_vault_configs WHERE user_id = ${userId} FOR UPDATE`
         );
         const cfg = configLock.rows[0];
         if (!cfg) {
           throw new VaultNotConfiguredError();
         }
-        if (cfg.vault_id !== input.vaultId) {
+        if (cfg.vault_id !== input.vaultId || cfg.version !== input.version) {
           throw new VaultEpochMismatchError();
         }
         if (cfg.verifier_iv === input.iv) {
@@ -304,14 +1088,15 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
           user_id: string;
           vault_id: string;
           verifier_iv: string;
+          version: number;
         }>(
-          sql`SELECT user_id, vault_id, verifier_iv FROM password_vault_configs WHERE user_id = ${userId} FOR UPDATE`
+          sql`SELECT user_id, vault_id, verifier_iv, version FROM password_vault_configs WHERE user_id = ${userId} FOR UPDATE`
         );
         const cfg = configLock.rows[0];
         if (!cfg) {
           throw new VaultNotConfiguredError();
         }
-        if (cfg.vault_id !== input.vaultId) {
+        if (cfg.vault_id !== input.vaultId || cfg.version !== input.version) {
           throw new VaultEpochMismatchError();
         }
         if (cfg.verifier_iv === input.iv) {

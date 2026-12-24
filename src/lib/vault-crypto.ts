@@ -1,17 +1,28 @@
 /**
  * Zero-Knowledge Client-Side Cryptography for MediaVault Password Manager.
- * Uses native Web Crypto API (PBKDF2-HMAC-SHA256 + AES-256-GCM) with non-extractable keys.
- * Plaintext passwords, usernames, websites, and notes NEVER leave the user's browser.
- * Every ciphertext binds owner `userId`, `vaultId` (vault epoch), `entryId`, and crypto `version` in GCM AAD.
+ * Uses native Web Crypto API (PBKDF2-HMAC-SHA256 + HKDF-SHA256 + AES-256-GCM) with non-extractable runtime keys.
+ *
+ * - Version 1 (legacy): Direct Master Passphrase -> Vault Key.
+ * - Version 2 (current): Envelope Encryption with a random 256-bit Vault DEK wrapped under BOTH:
+ *     1. Master Passphrase KEK (`masterWrappedDek`)
+ *     2. Split-Custody Recovery KEK (`recoveryWrappedDek`) combining the user's personal Recovery Answer
+ *        (e.g., "favorite person") with a server-gated Recovery Pepper protected behind optional
+ *        Microsoft Authenticator TOTP + 5-try/15m Redis lockout + recent Google re-auth.
+ *
+ * Plaintext passwords, usernames, websites, notes, Master Passphrases, and Recovery Answers
+ * NEVER leave the user's browser.
  */
 
 export const VAULT_CRYPTO_VERSION = 1;
+export const VAULT_CRYPTO_VERSION_V2 = 2;
 export const DEFAULT_KDF_ITERATIONS = 600_000;
 export const MIN_KDF_ITERATIONS = 310_000;
 export const MAX_KDF_ITERATIONS = 2_000_000;
 export const MIN_MASTER_PASSPHRASE_LENGTH = 10;
+export const MIN_RECOVERY_ANSWER_LENGTH = 2;
 
-const VERIFIER_SENTINEL = 'MEDIAVAULT_PASSWORD_VAULT_V1_OK';
+const VERIFIER_SENTINEL_V1 = 'MEDIAVAULT_PASSWORD_VAULT_V1_OK';
+const VERIFIER_SENTINEL_V2 = 'MEDIAVAULT_PASSWORD_VAULT_V2_OK';
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const CANONICAL_BASE64_PATTERN =
@@ -34,7 +45,50 @@ export interface SerializedVaultConfig {
   kdfIterations: number;
   verifierIv: string;
   verifierCiphertext: string;
+  masterWrappedDek?: string | null;
+  masterWrappedDekIv?: string | null;
+  recoverable?: boolean;
+  recoveryQuestion?: string | null;
+  totpEnabled?: boolean;
   version: number;
+}
+
+export interface SerializedVaultSetupV2 {
+  vaultId: string;
+  kdfSalt: string;
+  kdfIterations: number;
+  verifierIv: string;
+  verifierCiphertext: string;
+  masterWrappedDek: string;
+  masterWrappedDekIv: string;
+  dekProof: string;
+  recoveryQuestion: string;
+  recoverySalt: string;
+  recoveryIterations: number;
+  proofHash: string;
+  recoveryWrappedDek: string;
+  recoveryWrappedDekIv: string;
+  version: 2;
+}
+
+export interface MasterEnvelopeRotationV2 {
+  kdfSalt: string;
+  kdfIterations: number;
+  verifierIv: string;
+  verifierCiphertext: string;
+  masterWrappedDek: string;
+  masterWrappedDekIv: string;
+  dekProof: string;
+}
+
+export interface RecoveryEnvelopeUpdateV2 {
+  dekProof: string;
+  recoveryQuestion: string;
+  recoverySalt: string;
+  recoveryIterations: number;
+  proofHash: string;
+  recoveryWrappedDek: string;
+  recoveryWrappedDekIv: string;
 }
 
 export interface EncryptedBlob {
@@ -85,9 +139,13 @@ export function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
   }
   if (typeof Buffer !== 'undefined') {
     const buf = Buffer.from(b64, 'base64');
-    const out = new Uint8Array(new ArrayBuffer(buf.length));
-    out.set(buf);
-    return out;
+    try {
+      const out = new Uint8Array(new ArrayBuffer(buf.length));
+      out.set(buf);
+      return out;
+    } finally {
+      buf.fill(0);
+    }
   }
   const binary = atob(b64);
   const out = new Uint8Array(new ArrayBuffer(binary.length));
@@ -99,8 +157,22 @@ export function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
 
 function utf8Bytes(text: string): Uint8Array<ArrayBuffer> {
   const encoded = new TextEncoder().encode(text);
-  const out = new Uint8Array(new ArrayBuffer(encoded.byteLength));
-  out.set(encoded);
+  try {
+    const out = new Uint8Array(new ArrayBuffer(encoded.byteLength));
+    out.set(encoded);
+    return out;
+  } finally {
+    encoded.fill(0);
+  }
+}
+
+function concatBytes(
+  a: Uint8Array<ArrayBuffer>,
+  b: Uint8Array<ArrayBuffer>
+): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(a.byteLength + b.byteLength));
+  out.set(a, 0);
+  out.set(b, a.byteLength);
   return out;
 }
 
@@ -131,6 +203,59 @@ function buildEntryAad(
   version: number
 ): Uint8Array<ArrayBuffer> {
   return utf8Bytes(`mediavault:pw-entry:v${version}:${userId}:${vaultId}:${entryId}`);
+}
+
+function buildDekWrapAad(
+  slot: 'master' | 'recovery',
+  userId: string,
+  vaultId: string
+): Uint8Array<ArrayBuffer> {
+  return utf8Bytes(`mediavault:pw-dek-${slot}:v2:${userId}:${vaultId}`);
+}
+
+async function sha256Tagged(
+  tag: string,
+  payload: Uint8Array<ArrayBuffer>
+): Promise<Uint8Array<ArrayBuffer>> {
+  const tagBytes = utf8Bytes(tag);
+  const combined = concatBytes(tagBytes, payload);
+  try {
+    const digest = await getCrypto().subtle.digest('SHA-256', combined);
+    const digestView = new Uint8Array(digest);
+    try {
+      const out = new Uint8Array(new ArrayBuffer(digestView.byteLength));
+      out.set(digestView);
+      return out;
+    } finally {
+      digestView.fill(0);
+    }
+  } finally {
+    tagBytes.fill(0);
+    combined.fill(0);
+  }
+}
+
+async function computeDekProof(
+  rawDek: Uint8Array<ArrayBuffer>,
+  userId: string,
+  vaultId: string
+): Promise<string> {
+  const proofBytes = await sha256Tagged(`mediavault:dek-commit:v2:${userId}:${vaultId}:`, rawDek);
+  try {
+    return bytesToBase64(proofBytes);
+  } finally {
+    proofBytes.fill(0);
+  }
+}
+
+async function importNonExtractableDek(rawDek: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
+  if (rawDek.byteLength !== 32) {
+    throw new Error('Invalid vault DEK length');
+  }
+  return getCrypto().subtle.importKey('raw', rawDek, { name: 'AES-GCM', length: 256 }, false, [
+    'encrypt',
+    'decrypt',
+  ]);
 }
 
 export async function deriveVaultKey(
@@ -182,8 +307,593 @@ export async function deriveVaultKey(
 }
 
 /**
- * Generates a fresh vault epoch UUID + salt, derives the non-extractable AES-256-GCM vault key,
- * and produces an authenticated verifier payload bound to (userId, vaultId, version).
+ * Normalizes a recovery answer with Unicode NFC normalization so accented/non-ASCII names
+ * (e.g. "María" on macOS NFD vs Windows NFC) produce identical keys across devices.
+ */
+export function normalizeRecoveryAnswer(raw: string): string {
+  return raw.normalize('NFC').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+/**
+ * Derives two independent domain-separated secrets from the user's Recovery Answer:
+ *  - `proofHash`: sent to the server to verify against its server-keyed HMAC (zero plaintext sent)
+ *  - `clientWrapSecret`: stays strictly in browser RAM; combined with server `recoveryPepper` to unwrap DEK
+ */
+export async function deriveRecoveryMaterial(
+  rawAnswer: string,
+  salt: Uint8Array<ArrayBuffer>,
+  iterations: number = DEFAULT_KDF_ITERATIONS
+): Promise<{
+  proofHash: string;
+  clientWrapSecret: Uint8Array<ArrayBuffer>;
+}> {
+  const normalized = normalizeRecoveryAnswer(rawAnswer);
+  if (normalized.length < MIN_RECOVERY_ANSWER_LENGTH || normalized.length > 200) {
+    throw new Error(
+      `Recovery answer must be between ${MIN_RECOVERY_ANSWER_LENGTH} and 200 characters`
+    );
+  }
+  if (
+    !Number.isInteger(iterations) ||
+    iterations < MIN_KDF_ITERATIONS ||
+    iterations > MAX_KDF_ITERATIONS
+  ) {
+    throw new Error('Unsafe KDF iteration count');
+  }
+  if (salt.byteLength < 16 || salt.byteLength > 32) {
+    throw new Error('Invalid recovery salt length');
+  }
+
+  const cryptoApi = getCrypto();
+  const answerBytes = utf8Bytes(normalized);
+  let derivedBits: Uint8Array<ArrayBuffer> | null = null;
+  try {
+    const baseKey = await cryptoApi.subtle.importKey('raw', answerBytes, 'PBKDF2', false, [
+      'deriveBits',
+    ]);
+    const buf = await cryptoApi.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt,
+        iterations,
+        hash: 'SHA-256',
+      },
+      baseKey,
+      512
+    );
+    const bufView = new Uint8Array(buf);
+    derivedBits = new Uint8Array(new ArrayBuffer(bufView.byteLength));
+    derivedBits.set(bufView);
+    bufView.fill(0);
+
+    const leftHalf = new Uint8Array(new ArrayBuffer(32));
+    leftHalf.set(derivedBits.subarray(0, 32));
+    const rightHalf = new Uint8Array(new ArrayBuffer(32));
+    rightHalf.set(derivedBits.subarray(32, 64));
+
+    try {
+      const proofBytes = await sha256Tagged('mediavault:pw-rec-proof:v2:', leftHalf);
+      const clientWrapSecret = await sha256Tagged('mediavault:pw-rec-wrap:v2:', rightHalf);
+      const proofHash = bytesToBase64(proofBytes);
+      proofBytes.fill(0);
+      return { proofHash, clientWrapSecret };
+    } finally {
+      leftHalf.fill(0);
+      rightHalf.fill(0);
+    }
+  } finally {
+    answerBytes.fill(0);
+    derivedBits?.fill(0);
+  }
+}
+
+/**
+ * Combines the browser-only `clientWrapSecret` and server-gated `recoveryPepper` via HKDF-SHA256
+ * to derive the non-extractable AES-256-GCM Recovery KEK that wraps/unwraps the Vault DEK.
+ */
+async function deriveRecoveryKek(
+  clientWrapSecret: Uint8Array<ArrayBuffer>,
+  recoveryPepperBase64: string,
+  userId: string,
+  vaultId: string
+): Promise<CryptoKey> {
+  const pepperBytes = base64ToBytes(recoveryPepperBase64);
+  if (pepperBytes.byteLength !== 32) {
+    pepperBytes.fill(0);
+    throw new Error('Invalid server recovery pepper');
+  }
+  const ikm = concatBytes(clientWrapSecret, pepperBytes);
+  try {
+    const hkdfKey = await getCrypto().subtle.importKey('raw', ikm, 'HKDF', false, ['deriveKey']);
+    return await getCrypto().subtle.deriveKey(
+      {
+        name: 'HKDF',
+        hash: 'SHA-256',
+        salt: utf8Bytes(`mediavault:pw-rec-hkdf:v2:${userId}`),
+        info: utf8Bytes(`vault:${vaultId}`),
+      },
+      hkdfKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+  } finally {
+    pepperBytes.fill(0);
+    ikm.fill(0);
+  }
+}
+
+async function createVerifierV2(
+  dek: CryptoKey,
+  userId: string,
+  vaultId: string
+): Promise<{ verifierIv: string; verifierCiphertext: string }> {
+  const verifierIv = randomBytes(12);
+  const plaintext = utf8Bytes(
+    JSON.stringify({
+      check: VERIFIER_SENTINEL_V2,
+      uid: userId,
+      vaultId,
+      version: VAULT_CRYPTO_VERSION_V2,
+    })
+  );
+  try {
+    const ciphertextBuf = await getCrypto().subtle.encrypt(
+      {
+        name: 'AES-GCM',
+        iv: verifierIv,
+        additionalData: buildVerifierAad(userId, vaultId, VAULT_CRYPTO_VERSION_V2),
+      },
+      dek,
+      plaintext
+    );
+    return {
+      verifierIv: bytesToBase64(verifierIv),
+      verifierCiphertext: bytesToBase64(new Uint8Array(ciphertextBuf)),
+    };
+  } finally {
+    plaintext.fill(0);
+  }
+}
+
+async function verifySentinelV2(
+  dek: CryptoKey,
+  userId: string,
+  vaultId: string,
+  verifierIvB64: string,
+  verifierCiphertextB64: string
+): Promise<void> {
+  const iv = base64ToBytes(verifierIvB64);
+  const ciphertext = base64ToBytes(verifierCiphertextB64);
+  if (iv.byteLength !== 12) {
+    throw new Error('Corrupted vault verifier parameters');
+  }
+  const plainBuf = await getCrypto().subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv,
+      additionalData: buildVerifierAad(userId, vaultId, VAULT_CRYPTO_VERSION_V2),
+    },
+    dek,
+    ciphertext
+  );
+  const plainBytes = new Uint8Array(plainBuf);
+  try {
+    const parsed = JSON.parse(new TextDecoder().decode(plainBytes)) as {
+      check?: unknown;
+      uid?: unknown;
+      vaultId?: unknown;
+      version?: unknown;
+    };
+    if (
+      parsed.check !== VERIFIER_SENTINEL_V2 ||
+      parsed.uid !== userId ||
+      parsed.vaultId !== vaultId ||
+      parsed.version !== VAULT_CRYPTO_VERSION_V2
+    ) {
+      throw new Error('Invalid vault verifier');
+    }
+  } finally {
+    plainBytes.fill(0);
+  }
+}
+
+async function wrapRawDek(
+  kek: CryptoKey,
+  rawDek: Uint8Array<ArrayBuffer>,
+  slot: 'master' | 'recovery',
+  userId: string,
+  vaultId: string
+): Promise<{ wrapped: string; iv: string }> {
+  const iv = randomBytes(12);
+  const ct = await getCrypto().subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv,
+      additionalData: buildDekWrapAad(slot, userId, vaultId),
+    },
+    kek,
+    rawDek
+  );
+  return {
+    wrapped: bytesToBase64(new Uint8Array(ct)),
+    iv: bytesToBase64(iv),
+  };
+}
+
+async function unwrapRawDek(
+  kek: CryptoKey,
+  wrappedB64: string,
+  ivB64: string,
+  slot: 'master' | 'recovery',
+  userId: string,
+  vaultId: string
+): Promise<Uint8Array<ArrayBuffer>> {
+  const iv = base64ToBytes(ivB64);
+  const wrapped = base64ToBytes(wrappedB64);
+  if (iv.byteLength !== 12) {
+    throw new Error('Corrupted DEK envelope IV');
+  }
+  const plainBuf = await getCrypto().subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv,
+      additionalData: buildDekWrapAad(slot, userId, vaultId),
+    },
+    kek,
+    wrapped
+  );
+  const plainView = new Uint8Array(plainBuf);
+  try {
+    const out = new Uint8Array(new ArrayBuffer(plainView.byteLength));
+    out.set(plainView);
+    if (out.byteLength !== 32) {
+      out.fill(0);
+      throw new Error('Corrupted unwrapped DEK');
+    }
+    return out;
+  } finally {
+    plainView.fill(0);
+  }
+}
+
+/**
+ * Initializes a v2 Envelope-Encrypted Password Vault:
+ * generates a random 256-bit DEK, wraps it under BOTH the user's Master Passphrase
+ * and their Split-Custody Recovery Question + Server Pepper, and returns a non-extractable runtime DEK.
+ */
+export async function initializeVaultV2(params: {
+  passphrase: string;
+  recoveryQuestion: string;
+  recoveryAnswer: string;
+  recoveryPepper: string;
+  userId: string;
+  vaultId: string;
+  iterations?: number;
+}): Promise<{ key: CryptoKey; setup: SerializedVaultSetupV2 }> {
+  assertValidUuid(params.vaultId, 'vaultId');
+  const question = params.recoveryQuestion.trim();
+  if (question.length < 5 || question.length > 160) {
+    throw new Error('Recovery question must be between 5 and 160 characters');
+  }
+
+  const iterations = params.iterations ?? DEFAULT_KDF_ITERATIONS;
+  const masterSalt = randomBytes(16);
+  const recoverySalt = randomBytes(16);
+  const rawDek = randomBytes(32);
+
+  let clientWrapSecret: Uint8Array<ArrayBuffer> | null = null;
+  try {
+    const masterKek = await deriveVaultKey(params.passphrase, masterSalt, iterations);
+    const recMaterial = await deriveRecoveryMaterial(
+      params.recoveryAnswer,
+      recoverySalt,
+      iterations
+    );
+    clientWrapSecret = recMaterial.clientWrapSecret;
+
+    const recoveryKek = await deriveRecoveryKek(
+      clientWrapSecret,
+      params.recoveryPepper,
+      params.userId,
+      params.vaultId
+    );
+
+    const masterEnv = await wrapRawDek(masterKek, rawDek, 'master', params.userId, params.vaultId);
+    const recoveryEnv = await wrapRawDek(
+      recoveryKek,
+      rawDek,
+      'recovery',
+      params.userId,
+      params.vaultId
+    );
+
+    const dek = await importNonExtractableDek(rawDek);
+    const verifier = await createVerifierV2(dek, params.userId, params.vaultId);
+    const dekProof = await computeDekProof(rawDek, params.userId, params.vaultId);
+
+    return {
+      key: dek,
+      setup: {
+        vaultId: params.vaultId,
+        kdfSalt: bytesToBase64(masterSalt),
+        kdfIterations: iterations,
+        verifierIv: verifier.verifierIv,
+        verifierCiphertext: verifier.verifierCiphertext,
+        masterWrappedDek: masterEnv.wrapped,
+        masterWrappedDekIv: masterEnv.iv,
+        dekProof,
+        recoveryQuestion: question,
+        recoverySalt: bytesToBase64(recoverySalt),
+        recoveryIterations: iterations,
+        proofHash: recMaterial.proofHash,
+        recoveryWrappedDek: recoveryEnv.wrapped,
+        recoveryWrappedDekIv: recoveryEnv.iv,
+        version: VAULT_CRYPTO_VERSION_V2,
+      },
+    };
+  } finally {
+    rawDek.fill(0);
+    clientWrapSecret?.fill(0);
+  }
+}
+
+/**
+ * Unlocks a v1 OR v2 Password Vault using the user's Master Passphrase.
+ * Returns a strictly non-extractable runtime AES-256-GCM CryptoKey.
+ */
+export async function unlockVaultCrypto(
+  passphrase: string,
+  userId: string,
+  config: SerializedVaultConfig
+): Promise<CryptoKey> {
+  if (config.version !== VAULT_CRYPTO_VERSION && config.version !== VAULT_CRYPTO_VERSION_V2) {
+    throw new Error('Unsupported password vault encryption version');
+  }
+  assertValidUuid(config.vaultId, 'vaultId');
+
+  let salt: Uint8Array<ArrayBuffer>;
+  try {
+    salt = base64ToBytes(config.kdfSalt);
+  } catch {
+    throw new Error('Corrupted vault parameters');
+  }
+
+  const derivedKey = await deriveVaultKey(passphrase, salt, config.kdfIterations);
+
+  if (config.version === VAULT_CRYPTO_VERSION_V2) {
+    if (!config.masterWrappedDek || !config.masterWrappedDekIv) {
+      throw new Error('Corrupted v2 vault envelope');
+    }
+    let rawDek: Uint8Array<ArrayBuffer> | null = null;
+    try {
+      rawDek = await unwrapRawDek(
+        derivedKey,
+        config.masterWrappedDek,
+        config.masterWrappedDekIv,
+        'master',
+        userId,
+        config.vaultId
+      );
+      const dek = await importNonExtractableDek(rawDek);
+      await verifySentinelV2(
+        dek,
+        userId,
+        config.vaultId,
+        config.verifierIv,
+        config.verifierCiphertext
+      );
+      return dek;
+    } catch {
+      throw new Error('Incorrect master passphrase');
+    } finally {
+      rawDek?.fill(0);
+    }
+  }
+
+  // Legacy v1 direct-key unlock
+  let iv: Uint8Array<ArrayBuffer>;
+  let ciphertext: Uint8Array<ArrayBuffer>;
+  try {
+    iv = base64ToBytes(config.verifierIv);
+    ciphertext = base64ToBytes(config.verifierCiphertext);
+  } catch {
+    throw new Error('Corrupted vault verifier parameters');
+  }
+  if (iv.byteLength !== 12) {
+    throw new Error('Corrupted vault verifier parameters');
+  }
+
+  try {
+    const plainBuf = await getCrypto().subtle.decrypt(
+      {
+        name: 'AES-GCM',
+        iv,
+        additionalData: buildVerifierAad(userId, config.vaultId, VAULT_CRYPTO_VERSION),
+      },
+      derivedKey,
+      ciphertext
+    );
+    const plainBytes = new Uint8Array(plainBuf);
+    try {
+      const parsed = JSON.parse(new TextDecoder().decode(plainBytes)) as {
+        check?: unknown;
+        uid?: unknown;
+        vaultId?: unknown;
+        version?: unknown;
+      };
+      if (
+        parsed.check !== VERIFIER_SENTINEL_V1 ||
+        parsed.uid !== userId ||
+        parsed.vaultId !== config.vaultId ||
+        parsed.version !== VAULT_CRYPTO_VERSION
+      ) {
+        throw new Error('Invalid passphrase');
+      }
+      return derivedKey;
+    } finally {
+      plainBytes.fill(0);
+    }
+  } catch {
+    throw new Error('Incorrect master passphrase');
+  }
+}
+
+/**
+ * Non-Destructive Master Passphrase Reset (v2):
+ * Unwraps the exact existing Vault DEK using (clientWrapSecret + server recoveryPepper),
+ * then wraps that exact DEK under the user's NEW Master Passphrase — keeping all saved passwords intact!
+ */
+export async function recoverAndRewrapVaultV2(params: {
+  clientWrapSecret: Uint8Array<ArrayBuffer>;
+  recoveryPepper: string;
+  recoveryWrappedDek: string;
+  recoveryWrappedDekIv: string;
+  newPassphrase: string;
+  userId: string;
+  vaultId: string;
+  iterations?: number;
+}): Promise<{ key: CryptoKey; masterEnvelope: MasterEnvelopeRotationV2 }> {
+  assertValidUuid(params.vaultId, 'vaultId');
+  const iterations = params.iterations ?? DEFAULT_KDF_ITERATIONS;
+  const newMasterSalt = randomBytes(16);
+
+  let rawDek: Uint8Array<ArrayBuffer> | null = null;
+  try {
+    const recoveryKek = await deriveRecoveryKek(
+      params.clientWrapSecret,
+      params.recoveryPepper,
+      params.userId,
+      params.vaultId
+    );
+    rawDek = await unwrapRawDek(
+      recoveryKek,
+      params.recoveryWrappedDek,
+      params.recoveryWrappedDekIv,
+      'recovery',
+      params.userId,
+      params.vaultId
+    );
+
+    const newMasterKek = await deriveVaultKey(params.newPassphrase, newMasterSalt, iterations);
+    const newMasterEnv = await wrapRawDek(
+      newMasterKek,
+      rawDek,
+      'master',
+      params.userId,
+      params.vaultId
+    );
+    const dek = await importNonExtractableDek(rawDek);
+    const verifier = await createVerifierV2(dek, params.userId, params.vaultId);
+    const dekProof = await computeDekProof(rawDek, params.userId, params.vaultId);
+
+    return {
+      key: dek,
+      masterEnvelope: {
+        kdfSalt: bytesToBase64(newMasterSalt),
+        kdfIterations: iterations,
+        verifierIv: verifier.verifierIv,
+        verifierCiphertext: verifier.verifierCiphertext,
+        masterWrappedDek: newMasterEnv.wrapped,
+        masterWrappedDekIv: newMasterEnv.iv,
+        dekProof,
+      },
+    };
+  } finally {
+    rawDek?.fill(0);
+  }
+}
+
+/**
+ * Re-wraps the existing v2 Vault DEK under a new Recovery Question / Answer + fresh server Pepper
+ * (requires the user's current Master Passphrase so runtime DEK remains non-extractable).
+ */
+export async function rewrapRecoveryEnvelopeV2(params: {
+  currentPassphrase: string;
+  config: SerializedVaultConfig;
+  newRecoveryQuestion: string;
+  newRecoveryAnswer: string;
+  newRecoveryPepper: string;
+  userId: string;
+  iterations?: number;
+}): Promise<RecoveryEnvelopeUpdateV2> {
+  if (
+    params.config.version !== VAULT_CRYPTO_VERSION_V2 ||
+    !params.config.masterWrappedDek ||
+    !params.config.masterWrappedDekIv
+  ) {
+    throw new Error('Vault must be v2 to update recovery settings');
+  }
+  assertValidUuid(params.config.vaultId, 'vaultId');
+  const question = params.newRecoveryQuestion.trim();
+  if (question.length < 5 || question.length > 160) {
+    throw new Error('Recovery question must be between 5 and 160 characters');
+  }
+
+  const iterations = params.iterations ?? DEFAULT_KDF_ITERATIONS;
+  const masterSalt = base64ToBytes(params.config.kdfSalt);
+  const recoverySalt = randomBytes(16);
+
+  let rawDek: Uint8Array<ArrayBuffer> | null = null;
+  let clientWrapSecret: Uint8Array<ArrayBuffer> | null = null;
+  try {
+    const masterKek = await deriveVaultKey(
+      params.currentPassphrase,
+      masterSalt,
+      params.config.kdfIterations
+    );
+    try {
+      rawDek = await unwrapRawDek(
+        masterKek,
+        params.config.masterWrappedDek,
+        params.config.masterWrappedDekIv,
+        'master',
+        params.userId,
+        params.config.vaultId
+      );
+    } catch {
+      throw new Error('Incorrect current master passphrase');
+    }
+
+    const recMaterial = await deriveRecoveryMaterial(
+      params.newRecoveryAnswer,
+      recoverySalt,
+      iterations
+    );
+    clientWrapSecret = recMaterial.clientWrapSecret;
+
+    const recoveryKek = await deriveRecoveryKek(
+      clientWrapSecret,
+      params.newRecoveryPepper,
+      params.userId,
+      params.config.vaultId
+    );
+    const recoveryEnv = await wrapRawDek(
+      recoveryKek,
+      rawDek,
+      'recovery',
+      params.userId,
+      params.config.vaultId
+    );
+    const dekProof = await computeDekProof(rawDek, params.userId, params.config.vaultId);
+
+    return {
+      dekProof,
+      recoveryQuestion: question,
+      recoverySalt: bytesToBase64(recoverySalt),
+      recoveryIterations: iterations,
+      proofHash: recMaterial.proofHash,
+      recoveryWrappedDek: recoveryEnv.wrapped,
+      recoveryWrappedDekIv: recoveryEnv.iv,
+    };
+  } finally {
+    rawDek?.fill(0);
+    clientWrapSecret?.fill(0);
+  }
+}
+
+/**
+ * Legacy v1 initializer retained for backward-compatibility tests.
  */
 export async function initializeVaultCrypto(
   passphrase: string,
@@ -196,7 +906,7 @@ export async function initializeVaultCrypto(
   const verifierIv = randomBytes(12);
   const plaintext = utf8Bytes(
     JSON.stringify({
-      check: VERIFIER_SENTINEL,
+      check: VERIFIER_SENTINEL_V1,
       uid: userId,
       vaultId,
       version: VAULT_CRYPTO_VERSION,
@@ -231,81 +941,18 @@ export async function initializeVaultCrypto(
 }
 
 /**
- * Derives the vault key from the user's master passphrase and verifies it against
- * the stored AES-GCM verifier sentinel bound to (userId, vaultId, version).
- */
-export async function unlockVaultCrypto(
-  passphrase: string,
-  userId: string,
-  config: SerializedVaultConfig
-): Promise<CryptoKey> {
-  if (config.version !== VAULT_CRYPTO_VERSION) {
-    throw new Error('Unsupported password vault encryption version');
-  }
-  assertValidUuid(config.vaultId, 'vaultId');
-
-  let salt: Uint8Array<ArrayBuffer>;
-  let iv: Uint8Array<ArrayBuffer>;
-  let ciphertext: Uint8Array<ArrayBuffer>;
-  try {
-    salt = base64ToBytes(config.kdfSalt);
-    iv = base64ToBytes(config.verifierIv);
-    ciphertext = base64ToBytes(config.verifierCiphertext);
-  } catch {
-    throw new Error('Corrupted vault verifier parameters');
-  }
-  if (iv.byteLength !== 12) {
-    throw new Error('Corrupted vault verifier parameters');
-  }
-
-  const key = await deriveVaultKey(passphrase, salt, config.kdfIterations);
-  try {
-    const plainBuf = await getCrypto().subtle.decrypt(
-      {
-        name: 'AES-GCM',
-        iv,
-        additionalData: buildVerifierAad(userId, config.vaultId, config.version),
-      },
-      key,
-      ciphertext
-    );
-    const plainBytes = new Uint8Array(plainBuf);
-    try {
-      const parsed = JSON.parse(new TextDecoder().decode(plainBytes)) as {
-        check?: unknown;
-        uid?: unknown;
-        vaultId?: unknown;
-        version?: unknown;
-      };
-      if (
-        parsed.check !== VERIFIER_SENTINEL ||
-        parsed.uid !== userId ||
-        parsed.vaultId !== config.vaultId ||
-        parsed.version !== VAULT_CRYPTO_VERSION
-      ) {
-        throw new Error('Invalid passphrase');
-      }
-      return key;
-    } finally {
-      plainBytes.fill(0);
-    }
-  } catch {
-    throw new Error('Incorrect master passphrase');
-  }
-}
-
-/**
  * Encrypts a password entry payload client-side with a fresh random 96-bit AES-GCM IV
  * and AAD bound to (userId, vaultId, entryId, version).
  */
 export async function encryptPasswordEntry(
   key: CryptoKey,
-  ctx: { userId: string; vaultId: string; entryId?: string },
+  ctx: { userId: string; vaultId: string; entryId?: string; version?: 1 | 2 },
   payload: PasswordEntryPayload
 ): Promise<EncryptedBlob> {
   assertValidUuid(ctx.vaultId, 'vaultId');
   const entryId = ctx.entryId ?? generateUuid();
   assertValidUuid(entryId, 'entryId');
+  const version = ctx.version ?? VAULT_CRYPTO_VERSION_V2;
 
   const iv = randomBytes(12);
   const sanitizedPayload: PasswordEntryPayload = {
@@ -323,7 +970,7 @@ export async function encryptPasswordEntry(
       {
         name: 'AES-GCM',
         iv,
-        additionalData: buildEntryAad(ctx.userId, ctx.vaultId, entryId, VAULT_CRYPTO_VERSION),
+        additionalData: buildEntryAad(ctx.userId, ctx.vaultId, entryId, version),
       },
       key,
       plaintext
@@ -334,7 +981,7 @@ export async function encryptPasswordEntry(
       vaultId: ctx.vaultId,
       iv: bytesToBase64(iv),
       ciphertext: bytesToBase64(new Uint8Array(ciphertextBuf)),
-      version: VAULT_CRYPTO_VERSION,
+      version,
     };
   } finally {
     plaintext.fill(0);
@@ -354,7 +1001,7 @@ export async function decryptPasswordEntry(
   ctx: { userId: string; vaultId: string },
   blob: { id: string; vaultId: string; iv: string; ciphertext: string; version: number }
 ): Promise<PasswordEntryPayload> {
-  if (blob.version !== VAULT_CRYPTO_VERSION) {
+  if (blob.version !== VAULT_CRYPTO_VERSION && blob.version !== VAULT_CRYPTO_VERSION_V2) {
     throw new Error('Unsupported entry encryption version');
   }
   assertValidUuid(ctx.vaultId, 'vaultId');
@@ -448,7 +1095,6 @@ export function generateStrongPassword(opts: PasswordGeneratorOptions): string {
   const allChars = pools.join('');
   const chars: string[] = [];
 
-  // Guarantee at least one character from each enabled pool
   for (const pool of pools) {
     if (chars.length < length) {
       chars.push(pool[secureRandomIndex(pool.length)]!);
@@ -459,7 +1105,6 @@ export function generateStrongPassword(opts: PasswordGeneratorOptions): string {
     chars.push(allChars[secureRandomIndex(allChars.length)]!);
   }
 
-  // Unbiased Fisher-Yates shuffle
   for (let i = chars.length - 1; i > 0; i -= 1) {
     const j = secureRandomIndex(i + 1);
     const tmp = chars[i]!;
@@ -498,7 +1143,6 @@ export function sanitizeExternalHttpUrl(raw: string): string | null {
   if (!trimmed || trimmed.length > 300) return null;
   if (/[\s\u0000-\u001f]/.test(trimmed)) return null;
 
-  // Reject explicit non-http(s) schemes immediately
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !/^https?:\/\//i.test(trimmed)) {
     return null;
   }
