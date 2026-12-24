@@ -4,6 +4,7 @@ import { getFirebaseAdminAuth } from './firebase-admin';
 export interface AuthenticatedUser {
   uid: string;
   email: string | null;
+  isAdmin?: boolean;
 }
 
 export class AuthError extends Error {
@@ -20,9 +21,42 @@ export class AuthError extends Error {
 
 export type TokenVerifier = (idToken: string) => Promise<AuthenticatedUser>;
 
+/**
+ * Parses server-only ADMIN_EMAILS allowlist (comma-separated, case-insensitive).
+ * Fails closed to an empty set when unset.
+ */
+export function parseAdminEmails(raw = process.env.ADMIN_EMAILS): Set<string> {
+  if (!raw) return new Set();
+  return new Set(
+    raw
+      .split(',')
+      .map((entry) => entry.trim().toLowerCase())
+      .filter(Boolean)
+  );
+}
+
+/**
+ * Resolves admin status strictly from cryptographically verified Firebase token claims.
+ * - Accepts explicit Firebase Custom Claim `admin === true`, OR
+ * - Matches server-only `ADMIN_EMAILS` ONLY when `email_verified === true`.
+ */
+export function isAdminDecodedToken(decoded: {
+  admin?: unknown;
+  email?: unknown;
+  email_verified?: unknown;
+}): boolean {
+  if (decoded.admin === true) return true;
+  if (decoded.email_verified !== true || typeof decoded.email !== 'string') {
+    return false;
+  }
+  const allowlist = parseAdminEmails();
+  if (allowlist.size === 0) return false;
+  return allowlist.has(decoded.email.trim().toLowerCase());
+}
+
 async function defaultVerifyToken(idToken: string): Promise<AuthenticatedUser> {
   const auth = getFirebaseAdminAuth();
-  // checkRevoked = true rejects tokens from signed-out / disabled accounts.
+  // checkRevoked = true rejects tokens from signed-out / disabled / banned accounts.
   // Firebase Admin SDK pins RS256 and verifies signature, aud, iss, exp, and iat.
   const decoded = await auth.verifyIdToken(idToken, true);
   if (!decoded.uid || typeof decoded.uid !== 'string') {
@@ -31,6 +65,7 @@ async function defaultVerifyToken(idToken: string): Promise<AuthenticatedUser> {
   return {
     uid: decoded.uid,
     email: typeof decoded.email === 'string' ? decoded.email : null,
+    isAdmin: isAdminDecodedToken(decoded),
   };
 }
 
@@ -57,6 +92,32 @@ export async function requireAuth(
     return await verifier(token);
   } catch (err) {
     if (err instanceof AuthError) throw err;
-    throw new AuthError('Invalid or expired authorization token');
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : '';
+    // Only map Firebase token-rejection errors to 401; rethrow server/config outages as 500
+    if (
+      code.startsWith('auth/') &&
+      code !== 'auth/internal-error' &&
+      code !== 'auth/insufficient-permission'
+    ) {
+      throw new AuthError('Invalid or expired authorization token');
+    }
+    throw err;
   }
+}
+
+/**
+ * Enforces both valid non-revoked authentication AND server-verified admin role.
+ */
+export async function requireAdmin(
+  req: NextRequest,
+  verifier: TokenVerifier = defaultVerifyToken
+): Promise<AuthenticatedUser & { isAdmin: true }> {
+  const user = await requireAuth(req, verifier);
+  if (user.isAdmin !== true) {
+    throw new AuthError('Administrator privileges required', 403, 'FORBIDDEN');
+  }
+  return { ...user, isAdmin: true };
 }

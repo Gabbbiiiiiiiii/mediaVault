@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { and, desc, eq, inArray, lt, or, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, lt, ne, or, sql } from 'drizzle-orm';
 import { getDb, type VaultDatabase } from '@/db';
 import {
   mediaItems,
@@ -13,6 +13,8 @@ import {
   decodeCursor,
   encodeCursor,
   getDefaultUserQuotaBytes,
+  MAX_ADMIN_USER_QUOTA_BYTES,
+  MIN_ADMIN_USER_QUOTA_BYTES,
   type MediaAction,
 } from './validation';
 
@@ -396,6 +398,233 @@ export function createMediaRepo(db: VaultDatabase = getDb()): MediaRepository {
         countsByStatus,
         countsByCategory,
       };
+    },
+  };
+}
+
+export interface AdminSystemAggregates {
+  totalStoredBytes: number;
+  bytesByStatus: Record<MediaStatus, number>;
+  countsByStatus: Record<MediaStatus, number>;
+  countsByCategory: Record<MediaCategory, number>;
+  totalMediaItems: number;
+  totalThumbnails: number;
+  recentUploads30d: number;
+  pgDatabaseSizeBytes: number;
+}
+
+export interface AdminUserStorageAggregate {
+  userId: string;
+  usedBytes: number;
+  quotaBytes: number;
+  storedBytes: number;
+  countsByStatus: Record<MediaStatus, number>;
+}
+
+export interface AdminRepository {
+  getSystemAggregateMetrics(): Promise<AdminSystemAggregates>;
+  listUserStorageAggregates(): Promise<AdminUserStorageAggregate[]>;
+  setUserQuotaBytes(
+    targetUserId: string,
+    quotaBytes: number
+  ): Promise<{ userId: string; usedBytes: number; quotaBytes: number }>;
+}
+
+/**
+ * Strictly aggregate-only repository for server-verified administrators.
+ * NEVER selects individual media filenames, R2 keys, or file contents — preserving strict user file privacy.
+ */
+export function createAdminRepo(db: VaultDatabase = getDb()): AdminRepository {
+  return {
+    async getSystemAggregateMetrics() {
+      const [statusRows, categoryRows, extrasRows, dbSizeRes] = await Promise.all([
+        db
+          .select({
+            status: mediaItems.status,
+            count: sql<number>`COUNT(*)::int`,
+            bytes: sql<string>`COALESCE(SUM(${mediaItems.fileSize}), 0)::text`,
+          })
+          .from(mediaItems)
+          .groupBy(mediaItems.status),
+        db
+          .select({
+            category: mediaItems.category,
+            count: sql<number>`COUNT(*)::int`,
+          })
+          .from(mediaItems)
+          .where(ne(mediaItems.status, 'pending'))
+          .groupBy(mediaItems.category),
+        db
+          .select({
+            totalThumbs: sql<number>`COUNT(${mediaItems.thumbR2Key})::int`,
+            recentUploads30d: sql<number>`COUNT(*) FILTER (WHERE ${mediaItems.createdAt} >= NOW() - INTERVAL '30 days')::int`,
+          })
+          .from(mediaItems)
+          .where(ne(mediaItems.status, 'pending')),
+        db
+          .execute<{ db_bytes: string }>(
+            sql`SELECT pg_database_size(current_database())::text AS db_bytes`
+          )
+          .catch(() => ({ rows: [{ db_bytes: '0' }] })),
+      ]);
+
+      const bytesByStatus: Record<MediaStatus, number> = {
+        pending: 0,
+        active: 0,
+        archived: 0,
+        deleted: 0,
+      };
+      const countsByStatus: Record<MediaStatus, number> = {
+        pending: 0,
+        active: 0,
+        archived: 0,
+        deleted: 0,
+      };
+
+      // Exclude un-uploaded 'pending' reservations from live R2 stored totals
+      let totalStoredBytes = 0;
+      let totalMediaItems = 0;
+      for (const row of statusRows) {
+        const count = Number(row.count ?? 0);
+        const bytes = Number(row.bytes ?? 0);
+        countsByStatus[row.status] = count;
+        bytesByStatus[row.status] = bytes;
+        if (row.status !== 'pending') {
+          totalMediaItems += count;
+          totalStoredBytes += bytes;
+        }
+      }
+
+      const countsByCategory: Record<MediaCategory, number> = {
+        image: 0,
+        video: 0,
+        file: 0,
+      };
+      for (const row of categoryRows) {
+        countsByCategory[row.category] = Number(row.count ?? 0);
+      }
+
+      const extras = extrasRows[0];
+      const dbSizeRow = dbSizeRes.rows[0];
+
+      return {
+        totalStoredBytes,
+        bytesByStatus,
+        countsByStatus,
+        countsByCategory,
+        totalMediaItems,
+        totalThumbnails: Number(extras?.totalThumbs ?? 0),
+        recentUploads30d: Number(extras?.recentUploads30d ?? 0),
+        pgDatabaseSizeBytes: Number(dbSizeRow?.db_bytes ?? 0),
+      };
+    },
+
+    async listUserStorageAggregates() {
+      const defaultQuota = getDefaultUserQuotaBytes();
+      const [quotaRows, mediaAggRows] = await Promise.all([
+        db
+          .select({
+            userId: userQuotas.userId,
+            usedBytes: userQuotas.usedBytes,
+            quotaBytes: userQuotas.quotaBytes,
+          })
+          .from(userQuotas),
+        db
+          .select({
+            userId: mediaItems.userId,
+            status: mediaItems.status,
+            count: sql<number>`COUNT(*)::int`,
+            bytes: sql<string>`COALESCE(SUM(${mediaItems.fileSize}), 0)::text`,
+          })
+          .from(mediaItems)
+          .groupBy(mediaItems.userId, mediaItems.status),
+      ]);
+
+      const byUser = new Map<string, AdminUserStorageAggregate>();
+
+      const ensure = (userId: string): AdminUserStorageAggregate => {
+        let existing = byUser.get(userId);
+        if (!existing) {
+          existing = {
+            userId,
+            usedBytes: 0,
+            quotaBytes: defaultQuota,
+            storedBytes: 0,
+            countsByStatus: { pending: 0, active: 0, archived: 0, deleted: 0 },
+          };
+          byUser.set(userId, existing);
+        }
+        return existing;
+      };
+
+      for (const q of quotaRows) {
+        const entry = ensure(q.userId);
+        entry.usedBytes = Number(q.usedBytes ?? 0);
+        entry.quotaBytes = Number(q.quotaBytes ?? defaultQuota);
+      }
+
+      for (const m of mediaAggRows) {
+        const entry = ensure(m.userId);
+        entry.countsByStatus[m.status] = Number(m.count ?? 0);
+        if (m.status !== 'pending') {
+          entry.storedBytes += Number(m.bytes ?? 0);
+        }
+      }
+
+      return Array.from(byUser.values());
+    },
+
+    async setUserQuotaBytes(targetUserId, quotaBytes) {
+      if (
+        !Number.isSafeInteger(quotaBytes) ||
+        quotaBytes < MIN_ADMIN_USER_QUOTA_BYTES ||
+        quotaBytes > MAX_ADMIN_USER_QUOTA_BYTES
+      ) {
+        throw new Error('Quota bytes out of permitted bounds');
+      }
+
+      const now = new Date();
+      return db.transaction(async (tx) => {
+        const [sumRow] = await tx
+          .select({
+            totalBytes: sql<string>`COALESCE(SUM(${mediaItems.fileSize}), 0)::text`,
+          })
+          .from(mediaItems)
+          .where(eq(mediaItems.userId, targetUserId));
+
+        const initialUsedBytes = Number(sumRow?.totalBytes ?? 0);
+
+        const [row] = await tx
+          .insert(userQuotas)
+          .values({
+            userId: targetUserId,
+            usedBytes: initialUsedBytes,
+            quotaBytes,
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: userQuotas.userId,
+            set: {
+              quotaBytes,
+              updatedAt: now,
+            },
+          })
+          .returning({
+            userId: userQuotas.userId,
+            usedBytes: userQuotas.usedBytes,
+            quotaBytes: userQuotas.quotaBytes,
+          });
+
+        if (!row) {
+          throw new Error('Failed to update user quota');
+        }
+
+        return {
+          userId: row.userId,
+          usedBytes: Number(row.usedBytes ?? 0),
+          quotaBytes: Number(row.quotaBytes ?? quotaBytes),
+        };
+      });
     },
   };
 }

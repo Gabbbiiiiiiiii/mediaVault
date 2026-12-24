@@ -1,6 +1,7 @@
 'use client';
 
 import type { User } from 'firebase/auth';
+import type { AdminOverviewResponse } from './admin-handlers';
 import type { PublicMediaItem } from './media-handlers';
 import type { QuotaSummary } from './media-repo';
 import type { MediaAction } from './validation';
@@ -133,6 +134,50 @@ export async function fetchQuotaSummary(user: User): Promise<QuotaSummary> {
   const res = await fetch('/api/media/quota', {
     method: 'GET',
     headers: await authHeaders(user),
+  });
+  return parseApiResponse(res);
+}
+
+export async function fetchCurrentUserRole(
+  user: User
+): Promise<{ uid: string; email: string | null; isAdmin: boolean }> {
+  const res = await fetch('/api/auth/me', {
+    method: 'GET',
+    headers: await authHeaders(user),
+  });
+  return parseApiResponse(res);
+}
+
+export async function fetchAdminOverview(user: User): Promise<AdminOverviewResponse> {
+  const res = await fetch('/api/admin/overview', {
+    method: 'GET',
+    headers: await authHeaders(user),
+  });
+  return parseApiResponse(res);
+}
+
+export async function updateAdminUserQuota(
+  user: User,
+  uid: string,
+  quotaBytes: number
+): Promise<{ uid: string; usedBytes: number; quotaBytes: number }> {
+  const res = await fetch(`/api/admin/users/${encodeURIComponent(uid)}/quota`, {
+    method: 'PATCH',
+    headers: await authHeaders(user, true),
+    body: JSON.stringify({ quotaBytes }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function updateAdminUserStatus(
+  user: User,
+  uid: string,
+  disabled: boolean
+): Promise<{ uid: string; disabled: boolean }> {
+  const res = await fetch(`/api/admin/users/${encodeURIComponent(uid)}/status`, {
+    method: 'PATCH',
+    headers: await authHeaders(user, true),
+    body: JSON.stringify({ disabled }),
   });
   return parseApiResponse(res);
 }

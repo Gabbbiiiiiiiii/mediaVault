@@ -4,6 +4,9 @@ import { getAuth, type Auth } from 'firebase-admin/auth';
 let cachedApp: App | null = null;
 
 function getFirebaseAdminApp(): App {
+  if (process.env.NODE_ENV === 'production' && process.env.FIREBASE_AUTH_EMULATOR_HOST) {
+    throw new Error('FIREBASE_AUTH_EMULATOR_HOST must not be set in production');
+  }
   if (cachedApp) return cachedApp;
   const existing = getApps();
   if (existing.length > 0) {

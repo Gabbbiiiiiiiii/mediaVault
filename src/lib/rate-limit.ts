@@ -1,7 +1,15 @@
 import { Ratelimit } from '@upstash/ratelimit';
 import { Redis } from '@upstash/redis';
 
-export type RateLimitTier = 'uploadUrl' | 'complete' | 'previewUrl' | 'mutate' | 'list';
+export type RateLimitTier =
+  | 'uploadUrl'
+  | 'complete'
+  | 'previewUrl'
+  | 'mutate'
+  | 'list'
+  | 'authMe'
+  | 'adminPreAuth'
+  | 'admin';
 
 export interface RateLimitResult {
   allowed: boolean;
@@ -21,6 +29,9 @@ const TIER_CONFIGS: Record<RateLimitTier, TierConfig> = {
   previewUrl: { requests: 120, windowSeconds: 60 },
   mutate: { requests: 40, windowSeconds: 60 },
   list: { requests: 120, windowSeconds: 60 },
+  authMe: { requests: 120, windowSeconds: 60 },
+  adminPreAuth: { requests: 120, windowSeconds: 60 },
+  admin: { requests: 60, windowSeconds: 60 },
 };
 
 const upstashLimiters = new Map<RateLimitTier, Ratelimit>();

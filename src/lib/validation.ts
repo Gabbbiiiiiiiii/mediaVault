@@ -6,12 +6,12 @@ export const MAX_THUMB_UPLOAD_BYTES = 2_097_152; // 2 MB
 
 export function getMaxUploadBytes(): number {
   const parsed = Number(process.env.MAX_UPLOAD_BYTES);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_UPLOAD_BYTES;
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_UPLOAD_BYTES;
 }
 
 export function getDefaultUserQuotaBytes(): number {
   const parsed = Number(process.env.DEFAULT_USER_QUOTA_BYTES);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 10_737_418_240; // 10 GB
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 10_737_418_240; // 10 GB
 }
 
 export const uploadUrlRequestSchema = z
@@ -75,6 +75,31 @@ export const mutateBatchSchema = z
   .strict();
 
 export const mediaIdParamSchema = z.string().uuid();
+
+export const MIN_ADMIN_USER_QUOTA_BYTES = 10_485_760; // 10 MB
+export const MAX_ADMIN_USER_QUOTA_BYTES = 10_995_116_277_760; // 10 TB
+
+export const firebaseUidParamSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9_.:|@-]+$/, 'Invalid user identifier');
+
+export const adminUpdateQuotaSchema = z
+  .object({
+    quotaBytes: z
+      .number()
+      .int()
+      .min(MIN_ADMIN_USER_QUOTA_BYTES, 'Minimum quota is 10 MB')
+      .max(MAX_ADMIN_USER_QUOTA_BYTES, 'Maximum quota is 10 TB'),
+  })
+  .strict();
+
+export const adminUpdateStatusSchema = z
+  .object({
+    disabled: z.boolean(),
+  })
+  .strict();
 
 export const cursorPayloadSchema = z.union([
   z.object({

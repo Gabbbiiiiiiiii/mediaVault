@@ -13,10 +13,12 @@ import {
   Lock,
   LogOut,
   RotateCcw,
+  Shield,
   Square,
   Trash2,
 } from 'lucide-react';
 import {
+  fetchCurrentUserRole,
   fetchQuotaSummary,
   listMedia,
   mutateMediaBatch,
@@ -27,6 +29,7 @@ import { getFirebaseClientAuth } from '@/lib/firebase-client';
 import type { PublicMediaItem } from '@/lib/media-handlers';
 import type { QuotaSummary } from '@/lib/media-repo';
 import type { MediaAction } from '@/lib/validation';
+import { AdminConsole } from './AdminConsole';
 import { MediaPreviewModal } from './MediaPreviewModal';
 import { UploadDropzone } from './UploadDropzone';
 
@@ -43,6 +46,8 @@ export function VaultDashboard({ user }: { user: User }) {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [quota, setQuota] = useState<QuotaSummary | null>(null);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [section, setSection] = useState<'vault' | 'admin'>('vault');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [previewItem, setPreviewItem] = useState<PublicMediaItem | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
@@ -94,12 +99,14 @@ export function VaultDashboard({ user }: { user: User }) {
         limit: 50,
       }),
       fetchQuotaSummary(user).catch(() => null),
+      fetchCurrentUserRole(user).catch(() => null),
     ])
-      .then(([pageRes, quotaRes]) => {
+      .then(([pageRes, quotaRes, roleRes]) => {
         if (cancelled) return;
         setItems(pageRes.items);
         setNextCursor(pageRes.nextCursor);
         if (quotaRes) setQuota(quotaRes);
+        if (roleRes) setIsAdmin(roleRes.isAdmin);
         setError(null);
       })
       .catch((err) => {
@@ -189,12 +196,13 @@ export function VaultDashboard({ user }: { user: User }) {
                 key={id}
                 type="button"
                 onClick={() => {
+                  setSection('vault');
                   setSelectedIds(new Set());
                   setLoading(true);
                   setView(id);
                 }}
                 className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition ${
-                  view === id
+                  section === 'vault' && view === id
                     ? 'bg-indigo-600/20 text-indigo-300 ring-1 ring-indigo-500/30'
                     : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
                 }`}
@@ -208,6 +216,28 @@ export function VaultDashboard({ user }: { user: User }) {
                 )}
               </button>
             ))}
+
+            {isAdmin ? (
+              <div className="pt-3">
+                <div className="mb-1.5 px-3 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                  Administration
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSection('admin')}
+                  className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition ${
+                    section === 'admin'
+                      ? 'bg-emerald-600/20 text-emerald-300 ring-1 ring-emerald-500/35'
+                      : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Shield className="h-4 w-4" />
+                    Admin &amp; Billing
+                  </span>
+                </button>
+              </div>
+            ) : null}
           </nav>
         </div>
 
@@ -247,6 +277,15 @@ export function VaultDashboard({ user }: { user: User }) {
 
       {/* Main Content */}
       <main className="flex-1 overflow-y-auto p-5 md:p-8">
+        {section === 'admin' && isAdmin ? (
+          <AdminConsole
+            user={user}
+            onBackToVault={() => {
+              setSection('vault');
+              void loadQuota();
+            }}
+          />
+        ) : (
         <div className="mx-auto max-w-6xl space-y-6">
           {/* Upload Dropzone (Library view) */}
           {view === 'active' && (
@@ -474,6 +513,7 @@ export function VaultDashboard({ user }: { user: User }) {
             )}
           </div>
         </div>
+        )}
       </main>
 
       {previewItem && (
