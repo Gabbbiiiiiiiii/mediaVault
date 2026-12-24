@@ -9,6 +9,7 @@ export type RateLimitTier =
   | 'list'
   | 'authMe'
   | 'adminPreAuth'
+  | 'adminDenied'
   | 'admin';
 
 export interface RateLimitResult {
@@ -30,7 +31,8 @@ const TIER_CONFIGS: Record<RateLimitTier, TierConfig> = {
   mutate: { requests: 40, windowSeconds: 60 },
   list: { requests: 120, windowSeconds: 60 },
   authMe: { requests: 120, windowSeconds: 60 },
-  adminPreAuth: { requests: 120, windowSeconds: 60 },
+  adminPreAuth: { requests: 30, windowSeconds: 60 },
+  adminDenied: { requests: 10, windowSeconds: 900 },
   admin: { requests: 60, windowSeconds: 60 },
 };
 

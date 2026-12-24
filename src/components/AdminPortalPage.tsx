@@ -1,8 +1,10 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
+  GoogleAuthProvider,
   onAuthStateChanged,
   signInWithPopup,
   signOut,
@@ -17,13 +19,25 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
-import { fetchCurrentUserRole } from '@/lib/api-client';
-import {
-  getFirebaseClientAuth,
-  googleProvider,
-  isFirebaseConfigured,
-} from '@/lib/firebase-client';
-import { AdminConsole } from './AdminConsole';
+import { verifyAdminSession } from '@/lib/api-client';
+import { getFirebaseClientAuth, isFirebaseConfigured } from '@/lib/firebase-client';
+
+// Code-split AdminConsole so unauthorized visitors never download admin dashboard JS
+const AdminConsole = dynamic(
+  () => import('./AdminConsole').then((mod) => mod.AdminConsole),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="mx-auto max-w-6xl py-20 text-center text-sm text-slate-400">
+        Loading Admin &amp; Billing Console…
+      </div>
+    ),
+  }
+);
+
+// Always force Google account chooser on /admin (never silently reuse a browser profile)
+const adminGoogleProvider = new GoogleAuthProvider();
+adminGoogleProvider.setCustomParameters({ prompt: 'select_account' });
 
 const GOOGLE_MARK = (
   <svg className="h-5 w-5 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
@@ -56,6 +70,8 @@ export function AdminPortalPage() {
   const [roleError, setRoleError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [signInError, setSignInError] = useState<string | null>(null);
+  // Tracks explicit sign-in attempts initiated on /admin so unauthorized accounts are immediately signed out
+  const adminSignInAttemptRef = useRef(false);
 
   useEffect(() => {
     if (!configured) return;
@@ -77,15 +93,45 @@ export function AdminPortalPage() {
   useEffect(() => {
     if (!user) return;
     let cancelled = false;
+    const initiatedOnAdmin = adminSignInAttemptRef.current;
 
-    fetchCurrentUserRole(user)
-      .then((res) => {
+    verifyAdminSession(user, initiatedOnAdmin)
+      .then(async (res) => {
         if (cancelled) return;
-        setRoleState(res.isAdmin ? 'admin' : 'denied');
+        adminSignInAttemptRef.current = false;
+
+        if (res.ok) {
+          setRoleState('admin');
+          setSignInError(null);
+          return;
+        }
+
+        // If an unauthorized user attempted to sign in directly on /admin, sign them out immediately
+        if (initiatedOnAdmin && (res.status === 403 || res.status === 401 || res.status === 429)) {
+          const auth = getFirebaseClientAuth();
+          await signOut(auth).catch(() => undefined);
+          if (cancelled) return;
+          setSignInError(
+            res.status === 429
+              ? res.message
+              : 'Access denied: That Google account is not authorized for the Admin Portal and has been signed out.'
+          );
+          setRoleState('idle');
+          return;
+        }
+
+        if (res.status === 403 || res.status === 429) {
+          setRoleError(res.message);
+          setRoleState('denied');
+        } else {
+          setRoleError(res.message);
+          setRoleState('error');
+        }
       })
-      .catch((err) => {
+      .catch(() => {
         if (cancelled) return;
-        setRoleError(err instanceof Error ? err.message : 'Failed to verify administrator access');
+        adminSignInAttemptRef.current = false;
+        setRoleError('Could not reach the server to verify administrator privileges.');
         setRoleState('error');
       });
 
@@ -94,19 +140,23 @@ export function AdminPortalPage() {
     };
   }, [user]);
 
-  async function handleGoogleSignIn() {
+  async function handleAdminGoogleSignIn() {
     if (!configured || busy) return;
     setSignInError(null);
     setBusy(true);
+    adminSignInAttemptRef.current = true;
     try {
       const auth = getFirebaseClientAuth();
-      await signInWithPopup(auth, googleProvider);
+      await signInWithPopup(auth, adminGoogleProvider);
     } catch (err: unknown) {
+      adminSignInAttemptRef.current = false;
       const code =
         typeof err === 'object' && err !== null && 'code' in err
           ? String((err as { code?: unknown }).code)
           : '';
-      if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
+      if (code === 'auth/popup-blocked') {
+        setSignInError('Your browser blocked the Google sign-in popup. Allow popups and try again.');
+      } else if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
         setSignInError('Google sign-in could not be completed. Please try again.');
       }
     } finally {
@@ -116,13 +166,15 @@ export function AdminPortalPage() {
 
   async function handleSwitchAccount() {
     if (!configured || busy) return;
+    setSignInError(null);
     setBusy(true);
+    adminSignInAttemptRef.current = true;
     try {
       const auth = getFirebaseClientAuth();
       await signOut(auth);
-      await signInWithPopup(auth, googleProvider);
+      await signInWithPopup(auth, adminGoogleProvider);
     } catch {
-      // User cancelled or closed popup
+      adminSignInAttemptRef.current = false;
     } finally {
       setBusy(false);
     }
@@ -153,7 +205,7 @@ export function AdminPortalPage() {
               <Shield className="h-5 w-5" />
             </div>
             <span className="rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-1 font-mono text-[11px] text-emerald-300">
-              /admin
+              /admin · Restricted
             </span>
           </div>
 
@@ -161,8 +213,8 @@ export function AdminPortalPage() {
             MediaVault Admin Portal
           </h1>
           <p className="mt-2 text-sm leading-relaxed text-slate-400">
-            Restricted to verified system administrators. Sign in with an authorized Google account
-            to monitor developer billing quotas and manage accounts.
+            Authorized system administrators only. Unauthorized Google accounts are automatically
+            rejected and signed out by server-side RBAC.
           </p>
 
           {!configured ? (
@@ -174,18 +226,18 @@ export function AdminPortalPage() {
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void handleGoogleSignIn()}
+                onClick={() => void handleAdminGoogleSignIn()}
                 className="group flex w-full items-center justify-center gap-3 rounded-xl bg-white px-5 py-3.5 text-sm font-semibold text-slate-950 transition hover:bg-slate-100 disabled:opacity-60"
               >
                 {GOOGLE_MARK}
-                <span>{busy ? 'Opening Google Sign-In…' : 'Sign in with Google'}</span>
+                <span>{busy ? 'Verifying Admin Account…' : 'Sign in with Admin Google Account'}</span>
                 <ArrowRight className="h-4 w-4 text-slate-500 transition-transform group-hover:translate-x-0.5 group-hover:text-slate-950" />
               </button>
 
               {signInError ? (
                 <div
                   role="alert"
-                  className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"
+                  className="rounded-xl border border-rose-500/40 bg-rose-500/15 px-3.5 py-3 text-xs leading-relaxed text-rose-200"
                 >
                   {signInError}
                 </div>
@@ -203,7 +255,7 @@ export function AdminPortalPage() {
             </Link>
             <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
               <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-              Server RBAC enforced
+              Server RBAC + Lockout
             </span>
           </div>
         </div>
@@ -211,7 +263,7 @@ export function AdminPortalPage() {
     );
   }
 
-  // Signed in as non-admin OR verification error -> Strict 403 Access Denied screen
+  // Signed in from / as a regular user who navigated to /admin -> Strict 403 Access Denied screen
   if (roleState !== 'admin') {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#06080f] px-6 py-12 text-slate-100">
@@ -220,12 +272,14 @@ export function AdminPortalPage() {
             <ShieldAlert className="h-6 w-6" />
           </div>
           <h1 className="mt-5 text-xl font-semibold text-white">
-            {roleState === 'error' ? 'Unable to verify admin access' : '403 — Administrator Access Required'}
+            {roleState === 'error'
+              ? 'Unable to verify admin access'
+              : '403 — Administrator Access Required'}
           </h1>
           <p className="mt-2 text-sm leading-relaxed text-slate-400">
             {roleState === 'error'
               ? roleError ?? 'Could not reach the server to verify your permissions.'
-              : `Signed in as ${user.email ?? user.uid}, which does not have administrator privileges for this portal.`}
+              : `Your account (${user.email ?? user.uid}) does not have administrator privileges. This attempt has been rejected by the server.`}
           </p>
 
           <div className="mt-6 flex flex-col gap-2.5">
@@ -242,7 +296,7 @@ export function AdminPortalPage() {
               onClick={() => void handleSwitchAccount()}
               className="w-full rounded-xl border border-slate-700 bg-slate-900 px-4 py-2.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
             >
-              Switch Google Account
+              Sign in with an Admin Google Account
             </button>
             <button
               type="button"

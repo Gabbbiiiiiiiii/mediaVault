@@ -148,6 +148,33 @@ export async function fetchCurrentUserRole(
   return parseApiResponse(res);
 }
 
+export async function verifyAdminSession(
+  user: User,
+  forceRefresh = false
+): Promise<{ ok: true; uid: string; email: string | null } | { ok: false; status: number; message: string }> {
+  const token = await user.getIdToken(forceRefresh);
+  const res = await fetch('/api/admin/verify', {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    verified?: boolean;
+    uid?: string;
+    email?: string | null;
+    error?: { message?: string };
+  };
+  if (res.ok && data.verified === true && typeof data.uid === 'string') {
+    return { ok: true, uid: data.uid, email: data.email ?? null };
+  }
+  return {
+    ok: false,
+    status: res.status,
+    message: data.error?.message ?? 'Administrator privileges required',
+  };
+}
+
 export async function fetchAdminOverview(user: User): Promise<AdminOverviewResponse> {
   const res = await fetch('/api/admin/overview', {
     method: 'GET',

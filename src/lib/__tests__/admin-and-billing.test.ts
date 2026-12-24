@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import {
   handleAdminUpdateUserQuota,
   handleAdminUpdateUserStatus,
+  handleAdminVerify,
   handleGetAdminOverview,
   handleGetAuthMe,
   type AdminAuthDirectory,
@@ -374,12 +375,31 @@ describe('Admin RBAC, Privacy Isolation & Developer Billing Engine', () => {
       if (prevDbUrl) process.env.DATABASE_URL = prevDbUrl;
     }
 
-    // Non-admin hammering /api/admin/overview gets rate-limited (429)
+    // Non-admin hammering /api/admin/verify or /api/admin/overview hits 15-min lockout (429 after 10 denied attempts)
     const { deps, users } = createAdminHarness();
+    const verifyAdminOk = await handleAdminVerify(
+      new NextRequest('http://localhost:3000/api/admin/verify', {
+        headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+      }),
+      deps
+    );
+    expect(verifyAdminOk.status).toBe(200);
+    expect(await verifyAdminOk.json()).toEqual({
+      verified: true,
+      uid: 'uid_admin',
+      email: 'boss@example.com',
+    });
+
+    const verifyUnauth = await handleAdminVerify(
+      new NextRequest('http://localhost:3000/api/admin/verify'),
+      deps
+    );
+    expect(verifyUnauth.status).toBe(401);
+
     let lastStatus = 403;
-    for (let i = 0; i < 61; i++) {
-      const res = await handleGetAdminOverview(
-        new NextRequest('http://localhost:3000/api/admin/overview', {
+    for (let i = 0; i < 11; i++) {
+      const res = await handleAdminVerify(
+        new NextRequest('http://localhost:3000/api/admin/verify', {
           headers: { Authorization: `Bearer ${USER_TOKEN}` },
         }),
         deps

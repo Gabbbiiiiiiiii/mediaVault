@@ -252,10 +252,51 @@ async function enforceAdminGate(
   }
 
   if (user.isAdmin !== true) {
+    // Track repeated unauthorized admin probes with a 15-minute lockout window
+    const deniedRl = await rateLimiter('adminDenied', user.uid);
+    console.warn('[MediaVault Security] Denied unauthorized admin access attempt', {
+      uid: user.uid,
+      path: req.nextUrl.pathname,
+      ip,
+      remainingBeforeLockout: deniedRl.remaining,
+    });
+    if (!deniedRl.allowed) {
+      return {
+        ok: false,
+        error: apiError(
+          429,
+          'ADMIN_ACCESS_LOCKED',
+          'Too many unauthorized administrator access attempts. Try again later.',
+          rateLimitHeaders(deniedRl)
+        ),
+      };
+    }
     throw new AuthError('Administrator privileges required', 403, 'FORBIDDEN');
   }
 
   return { ok: true, admin: { ...user, isAdmin: true } };
+}
+
+/**
+ * Dedicated server-side verification gate for the /admin portal.
+ * Returns 200 ONLY for server-verified administrators; rejects all others with 401/403/429.
+ */
+export async function handleAdminVerify(
+  req: NextRequest,
+  overrides?: Pick<AdminHandlerDeps, 'verifyToken' | 'rateLimiter'>
+): Promise<NextResponse> {
+  try {
+    const gate = await enforceAdminGate(req, overrides);
+    if (!gate.ok) return gate.error;
+
+    return privateJson({
+      verified: true,
+      uid: gate.admin.uid,
+      email: gate.admin.email,
+    });
+  } catch (err) {
+    return handleAdminError(err);
+  }
 }
 
 export async function handleGetAuthMe(
