@@ -43,12 +43,16 @@ import { resetDevRateLimits } from '../rate-limit';
 import { passwordEntryCreateSchema } from '../validation';
 import {
   base64ToBytes,
+  bytesToBase64,
+  createVaultAccountId,
   decryptPasswordEntry,
   deriveRecoveryMaterial,
   encryptPasswordEntry,
   generateStrongPassword,
+  getEntryAccounts,
   initializeVaultCrypto,
   initializeVaultV2,
+  MAX_ACCOUNTS_PER_ENTRY,
   MIN_KDF_ITERATIONS,
   normalizeRecoveryAnswer,
   recoverAndRewrapVaultV2,
@@ -1446,5 +1450,340 @@ describe('Zero-Knowledge Password Vault Crypto, Non-Destructive Recovery & API S
     expect(sanitizeExternalHttpUrl('javascript:alert(1)')).toBeNull();
     expect(sanitizeExternalHttpUrl('facebook.com@evil.com')).toBeNull();
     expect(sanitizeExternalHttpUrl('facebook.com')).toBe('https://facebook.com/');
+  });
+
+  it('supports backward-compatible multi-account service cards, bounds checks, and preserves all accounts through non-destructive recovery', async () => {
+    const nowRef = { value: 1_750_000_000_000 };
+    const { deps } = createPasswordHarness(500, nowRef);
+
+    // 1. Set up v2 recoverable vault
+    const initRes = await handleInitPasswordSetup(
+      new NextRequest('http://localhost:3000/api/passwords/setup/init', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'setup' }),
+      }),
+      deps
+    );
+    expect(initRes.status).toBe(200);
+    const init = (await initRes.json()) as {
+      enrollmentId: string;
+      vaultId: string;
+      recoveryPepper: string;
+    };
+
+    const { key, setup } = await initializeVaultV2({
+      passphrase: 'ChessMasterPassphrase!2026',
+      recoveryQuestion: 'Who is your favorite person?',
+      recoveryAnswer: 'Mom',
+      recoveryPepper: init.recoveryPepper,
+      userId: 'user_alice',
+      vaultId: init.vaultId,
+      iterations: MIN_KDF_ITERATIONS,
+    });
+
+    const setupRes = await handleSetupPasswordVault(
+      new NextRequest('http://localhost:3000/api/passwords/setup', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enrollmentId: init.enrollmentId,
+          ...setup,
+          enableTotp: false,
+        }),
+      }),
+      deps
+    );
+    expect(setupRes.status).toBe(201);
+
+    // 2. Legacy single-account payload (raw JSON WITHOUT an `accounts` field) decrypts cleanly
+    const legacyEntryId = crypto.randomUUID();
+    const legacyIv = crypto.randomBytes(12);
+    const legacyAad = new TextEncoder().encode(
+      `mediavault:pw-entry:v2:user_alice:${init.vaultId}:${legacyEntryId}`
+    );
+    const legacyPlain = new TextEncoder().encode(
+      JSON.stringify({
+        title: 'Chess',
+        website: 'https://www.chess.com/home',
+        username: 'gabbyyyyyyy',
+        password: 'MainChessPassword#1',
+        notes: 'Main club notes',
+        category: 'other',
+      })
+    );
+    const legacyCt = await globalThis.crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: legacyIv, additionalData: legacyAad },
+      key,
+      legacyPlain
+    );
+
+    const legacyBlob = {
+      id: legacyEntryId,
+      vaultId: init.vaultId,
+      iv: bytesToBase64(new Uint8Array(legacyIv)),
+      ciphertext: bytesToBase64(new Uint8Array(legacyCt)),
+      version: 2 as const,
+    };
+
+    const createLegacyRes = await handleCreatePasswordEntry(
+      new NextRequest('http://localhost:3000/api/passwords', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(legacyBlob),
+      }),
+      deps
+    );
+    expect(createLegacyRes.status).toBe(201);
+
+    const decodedLegacy = await decryptPasswordEntry(
+      key,
+      { userId: 'user_alice', vaultId: init.vaultId },
+      legacyBlob
+    );
+    expect(decodedLegacy.title).toBe('Chess');
+    expect(decodedLegacy.username).toBe('gabbyyyyyyy');
+    expect(decodedLegacy.accounts).toEqual([
+      {
+        id: 'primary',
+        label: '',
+        username: 'gabbyyyyyyy',
+        password: 'MainChessPassword#1',
+        notes: '',
+      },
+    ]);
+
+    // 3. Append a 2nd Chess account into the SAME uniform card via PATCH with a fresh IV
+    const secondAcctId = createVaultAccountId();
+    const updatedEnc = await encryptPasswordEntry(
+      key,
+      { userId: 'user_alice', vaultId: init.vaultId, entryId: legacyEntryId, version: 2 },
+      {
+        title: decodedLegacy.title,
+        website: decodedLegacy.website,
+        username: decodedLegacy.username,
+        password: decodedLegacy.password,
+        notes: decodedLegacy.notes,
+        category: decodedLegacy.category,
+        accounts: [
+          { ...decodedLegacy.accounts![0]!, label: 'Main' },
+          {
+            id: secondAcctId,
+            label: 'Alt',
+            username: 'gabby_blitz_alt',
+            password: 'AltChessPassword#2',
+            notes: 'Blitz practice account',
+          },
+        ],
+      }
+    );
+    expect(updatedEnc.iv).not.toBe(legacyBlob.iv);
+
+    const updateRes = await handleUpdatePasswordEntry(
+      new NextRequest(`http://localhost:3000/api/passwords/${legacyEntryId}`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          vaultId: updatedEnc.vaultId,
+          iv: updatedEnc.iv,
+          ciphertext: updatedEnc.ciphertext,
+          version: updatedEnc.version,
+        }),
+      }),
+      legacyEntryId,
+      deps
+    );
+    expect(updateRes.status).toBe(200);
+
+    // Verify still only 1 Chess card exists in the vault (uniform single box!)
+    const listRes = await handleListPasswords(
+      new NextRequest('http://localhost:3000/api/passwords?limit=50', {
+        headers: { Authorization: `Bearer ${TOKEN_A}` },
+      }),
+      deps
+    );
+    expect(listRes.status).toBe(200);
+    const listBody = (await listRes.json()) as {
+      totalCount: number;
+      entries: Array<{ id: string; vaultId: string; iv: string; ciphertext: string; version: number }>;
+    };
+    expect(listBody.totalCount).toBe(1);
+    expect(listBody.entries).toHaveLength(1);
+
+    const decodedMulti = await decryptPasswordEntry(
+      key,
+      { userId: 'user_alice', vaultId: init.vaultId },
+      listBody.entries[0]!
+    );
+    expect(decodedMulti.username).toBe('gabbyyyyyyy');
+    expect(decodedMulti.password).toBe('MainChessPassword#1');
+    expect(decodedMulti.accounts).toHaveLength(2);
+    expect(decodedMulti.accounts![0]!.label).toBe('Main');
+    expect(decodedMulti.accounts![1]).toEqual({
+      id: secondAcctId,
+      label: 'Alt',
+      username: 'gabby_blitz_alt',
+      password: 'AltChessPassword#2',
+      notes: 'Blitz practice account',
+    });
+
+    // 4. Perform a non-destructive Master Passphrase reset and confirm BOTH Chess accounts survive
+    const metaRes = await handleGetRecoveryMeta(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/meta', {
+        headers: { Authorization: `Bearer ${TOKEN_A}` },
+      }),
+      deps
+    );
+    const meta = (await metaRes.json()) as {
+      recoverySalt: string;
+      recoveryIterations: number;
+    };
+    const recMat = await deriveRecoveryMaterial(
+      'mom',
+      base64ToBytes(meta.recoverySalt),
+      meta.recoveryIterations
+    );
+
+    const chalRes = await handleRecoveryChallenge(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/challenge', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ proofHash: recMat.proofHash }),
+      }),
+      deps
+    );
+    expect(chalRes.status).toBe(200);
+    const chal = (await chalRes.json()) as {
+      grantId: string;
+      vaultId: string;
+      recoveryPepper: string;
+      recoveryWrappedDek: string;
+      recoveryWrappedDekIv: string;
+    };
+
+    const { key: recoveredKey, masterEnvelope } = await recoverAndRewrapVaultV2({
+      clientWrapSecret: recMat.clientWrapSecret,
+      recoveryPepper: chal.recoveryPepper,
+      recoveryWrappedDek: chal.recoveryWrappedDek,
+      recoveryWrappedDekIv: chal.recoveryWrappedDekIv,
+      newPassphrase: 'BrandNewChessPassphrase!99',
+      userId: 'user_alice',
+      vaultId: chal.vaultId,
+      iterations: MIN_KDF_ITERATIONS,
+    });
+    recMat.clientWrapSecret.fill(0);
+
+    const compRes = await handleRecoveryComplete(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/complete', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grantId: chal.grantId,
+          vaultId: chal.vaultId,
+          ...masterEnvelope,
+        }),
+      }),
+      deps
+    );
+    expect(compRes.status).toBe(200);
+
+    const afterReset = await decryptPasswordEntry(
+      recoveredKey,
+      { userId: 'user_alice', vaultId: init.vaultId },
+      listBody.entries[0]!
+    );
+    expect(afterReset.accounts).toHaveLength(2);
+    expect(afterReset.accounts![1]!.username).toBe('gabby_blitz_alt');
+    expect(afterReset.accounts![1]!.password).toBe('AltChessPassword#2');
+
+    // 5. Security bounds: reject > MAX_ACCOUNTS_PER_ENTRY and oversized ciphertext payloads
+    const tooManyAccounts = Array.from({ length: MAX_ACCOUNTS_PER_ENTRY + 1 }, (_, i) => ({
+      id: createVaultAccountId(),
+      label: `Acct ${i + 1}`,
+      username: `user${i}@chess.com`,
+      password: `Pass#${i}12345`,
+      notes: '',
+    }));
+    await expect(
+      encryptPasswordEntry(
+        recoveredKey,
+        { userId: 'user_alice', vaultId: init.vaultId, version: 2 },
+        {
+          title: 'Chess',
+          website: 'https://chess.com',
+          username: 'user0@chess.com',
+          password: 'Pass#012345',
+          notes: '',
+          category: 'other',
+          accounts: tooManyAccounts,
+        }
+      )
+    ).rejects.toThrow(/at most 10 accounts/i);
+
+    const hugeAccounts = Array.from({ length: MAX_ACCOUNTS_PER_ENTRY }, (_, i) => ({
+      id: createVaultAccountId(),
+      label: 'L'.repeat(40),
+      username: 'u'.repeat(200),
+      password: 'p'.repeat(512),
+      notes: 'n'.repeat(300) + String(i),
+    }));
+    await expect(
+      encryptPasswordEntry(
+        recoveredKey,
+        { userId: 'user_alice', vaultId: init.vaultId, version: 2 },
+        {
+          title: 'T'.repeat(120),
+          website: 'https://example.com/' + 'a'.repeat(260),
+          username: 'u'.repeat(200),
+          password: 'p'.repeat(512),
+          notes: 'x'.repeat(2000),
+          category: 'other',
+          accounts: hugeAccounts,
+        }
+      )
+    ).rejects.toThrow(/encrypted size limit/i);
+
+    // 6. Malformed decrypted JSON resilience + duplicate account ID deduplication
+    const malformedId = crypto.randomUUID();
+    const malformedIv = crypto.randomBytes(12);
+    const malformedAad = new TextEncoder().encode(
+      `mediavault:pw-entry:v2:user_alice:${init.vaultId}:${malformedId}`
+    );
+    const malformedPlain = new TextEncoder().encode(
+      JSON.stringify({
+        title: 'Chess',
+        website: '',
+        username: 'fallback',
+        password: 'fb',
+        notes: '',
+        category: 'other',
+        accounts: [
+          null,
+          'not-an-object',
+          { id: 'dup', label: 'First', username: 'first_u', password: 'p1', notes: '' },
+          { id: 'dup', label: 'Second', username: 'second_u', password: 'p2', notes: '' },
+        ],
+      })
+    );
+    const malformedCt = await globalThis.crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: malformedIv, additionalData: malformedAad },
+      recoveredKey,
+      malformedPlain
+    );
+    const decodedMalformed = await decryptPasswordEntry(
+      recoveredKey,
+      { userId: 'user_alice', vaultId: init.vaultId },
+      {
+        id: malformedId,
+        vaultId: init.vaultId,
+        iv: bytesToBase64(new Uint8Array(malformedIv)),
+        ciphertext: bytesToBase64(new Uint8Array(malformedCt)),
+        version: 2,
+      }
+    );
+    expect(decodedMalformed.accounts).toHaveLength(2);
+    expect(decodedMalformed.accounts![0]!.id).toBe('dup');
+    expect(decodedMalformed.accounts![1]!.id).not.toBe('dup');
+    expect(getEntryAccounts({ username: 'only_legacy', password: 'pw' })).toHaveLength(1);
   });
 });

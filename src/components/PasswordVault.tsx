@@ -22,6 +22,7 @@ import {
   Sparkles,
   Trash2,
   Unlock,
+  UserPlus,
   X,
 } from 'lucide-react';
 import {
@@ -46,12 +47,17 @@ import type {
 } from '@/lib/password-handlers';
 import {
   base64ToBytes,
+  createVaultAccountId,
   decryptPasswordEntry,
   deriveRecoveryMaterial,
   encryptPasswordEntry,
   evaluatePasswordStrength,
   generateStrongPassword,
+  getEntryAccounts,
   initializeVaultV2,
+  MAX_ACCOUNT_LABEL_LENGTH,
+  MAX_ACCOUNT_NOTES_LENGTH,
+  MAX_ACCOUNTS_PER_ENTRY,
   MIN_MASTER_PASSPHRASE_LENGTH,
   MIN_RECOVERY_ANSWER_LENGTH,
   normalizeRecoveryAnswer,
@@ -61,14 +67,31 @@ import {
   unlockVaultCrypto,
   type PasswordCategory,
   type PasswordEntryPayload,
+  type VaultAccountCredential,
 } from '@/lib/vault-crypto';
 import { LocalQrCode } from './LocalQrCode';
 
 interface DecryptedPasswordItem extends PasswordEntryPayload {
   id: string;
+  accounts: VaultAccountCredential[];
   createdAt: string;
   updatedAt: string;
   decryptionError?: boolean;
+}
+
+interface ServiceCardFormState {
+  title: string;
+  website: string;
+  notes: string;
+  category: PasswordCategory;
+  accounts: VaultAccountCredential[];
+}
+
+interface QuickAddAccountFormState {
+  label: string;
+  username: string;
+  password: string;
+  notes: string;
 }
 
 interface PendingServerEnrollment {
@@ -135,14 +158,68 @@ function strengthBarColor(score: number): string {
   return 'bg-emerald-400';
 }
 
-const EMPTY_FORM: PasswordEntryPayload = {
-  title: '',
-  website: '',
+function createEmptyAccount(): VaultAccountCredential {
+  return {
+    id: createVaultAccountId(),
+    label: '',
+    username: '',
+    password: '',
+    notes: '',
+  };
+}
+
+function createEmptyServiceForm(): ServiceCardFormState {
+  return {
+    title: '',
+    website: '',
+    notes: '',
+    category: 'social',
+    accounts: [createEmptyAccount()],
+  };
+}
+
+const EMPTY_QUICK_ADD: QuickAddAccountFormState = {
+  label: '',
   username: '',
   password: '',
   notes: '',
-  category: 'social',
 };
+
+function accountMatchesQuery(acc: VaultAccountCredential, q: string): boolean {
+  if (!q) return false;
+  return (
+    acc.username.toLowerCase().includes(q) ||
+    acc.label.toLowerCase().includes(q) ||
+    acc.notes.toLowerCase().includes(q)
+  );
+}
+
+function resolveActiveAccount(
+  item: DecryptedPasswordItem,
+  activeAccountByEntry: Record<string, string>,
+  searchQuery: string
+): VaultAccountCredential {
+  const accounts = item.accounts;
+  const preferredId = activeAccountByEntry[item.id];
+  const preferred = preferredId ? accounts.find((a) => a.id === preferredId) : undefined;
+  const q = searchQuery.trim().toLowerCase();
+  if (q) {
+    if (preferred && accountMatchesQuery(preferred, q)) return preferred;
+    const matched = accounts.find((a) => accountMatchesQuery(a, q));
+    if (matched) return matched;
+  }
+  return preferred ?? accounts[0]!;
+}
+
+function extractNormalizedHost(rawUrl: string): string | null {
+  const safe = sanitizeExternalHttpUrl(rawUrl);
+  if (!safe) return null;
+  try {
+    return new URL(safe).hostname.replace(/^www\./i, '').toLowerCase();
+  } catch {
+    return null;
+  }
+}
 
 async function reauthWithGoogle(user: User): Promise<void> {
   const provider = new GoogleAuthProvider();
@@ -208,23 +285,31 @@ export function PasswordVault({ user }: { user: User }) {
   // Unlocked UI state
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'all' | PasswordCategory>('all');
+  const [activeAccountByEntry, setActiveAccountByEntry] = useState<Record<string, string>>({});
   const [revealedIds, setRevealedIds] = useState<Set<string>>(new Set());
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [mutatingId, setMutatingId] = useState<string | null>(null);
 
-  // Add / Edit Entry Modal state
+  // Add / Edit Service Card Modal state
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [form, setForm] = useState<PasswordEntryPayload>(EMPTY_FORM);
-  const [showFormPw, setShowFormPw] = useState(false);
-  const [showGenerator, setShowGenerator] = useState(false);
+  const [form, setForm] = useState<ServiceCardFormState>(() => createEmptyServiceForm());
+  const [revealedFormAccountIds, setRevealedFormAccountIds] = useState<Set<string>>(new Set());
+  const [generatorAccountId, setGeneratorAccountId] = useState<string | null>(null);
+  const [confirmRemoveAccountId, setConfirmRemoveAccountId] = useState<string | null>(null);
   const [genLength, setGenLength] = useState(20);
   const [genUpper, setGenUpper] = useState(true);
   const [genLower, setGenLower] = useState(true);
   const [genNumbers, setGenNumbers] = useState(true);
   const [genSymbols, setGenSymbols] = useState(true);
   const [savingEntry, setSavingEntry] = useState(false);
+
+  // Quick "Add Account to existing Service" Modal state
+  const [quickAddTargetId, setQuickAddTargetId] = useState<string | null>(null);
+  const [quickAddForm, setQuickAddForm] = useState<QuickAddAccountFormState>(EMPTY_QUICK_ADD);
+  const [quickAddShowPw, setQuickAddShowPw] = useState(false);
+  const [quickAddShowGen, setQuickAddShowGen] = useState(false);
 
   // Lifecycle & security refs
   const mountedRef = useRef(true);
@@ -296,9 +381,19 @@ export function PasswordVault({ user }: { user: User }) {
   const closeModal = useCallback(() => {
     setModalOpen(false);
     setEditingId(null);
-    setForm(EMPTY_FORM);
-    setShowFormPw(false);
-    setShowGenerator(false);
+    setForm(createEmptyServiceForm());
+    setRevealedFormAccountIds(new Set());
+    setGeneratorAccountId(null);
+    setConfirmRemoveAccountId(null);
+    setError(null);
+  }, []);
+
+  const closeQuickAddModal = useCallback(() => {
+    setQuickAddTargetId(null);
+    setQuickAddForm(EMPTY_QUICK_ADD);
+    setQuickAddShowPw(false);
+    setQuickAddShowGen(false);
+    setError(null);
   }, []);
 
   const closeSettingsModal = useCallback(() => {
@@ -334,13 +429,19 @@ export function PasswordVault({ user }: { user: User }) {
 
       setVaultKey(null);
       setItems([]);
+      setActiveAccountByEntry({});
       setRevealedIds(new Set());
       setCopiedKey(null);
       setModalOpen(false);
       setEditingId(null);
-      setForm(EMPTY_FORM);
-      setShowFormPw(false);
-      setShowGenerator(false);
+      setForm(createEmptyServiceForm());
+      setRevealedFormAccountIds(new Set());
+      setGeneratorAccountId(null);
+      setConfirmRemoveAccountId(null);
+      setQuickAddTargetId(null);
+      setQuickAddForm(EMPTY_QUICK_ADD);
+      setQuickAddShowPw(false);
+      setQuickAddShowGen(false);
       setPassphrase('');
       setConfirmPassphrase('');
       setRecoveryAnswer('');
@@ -507,9 +608,11 @@ export function PasswordVault({ user }: { user: User }) {
       rawEntries.map(async (entry) => {
         try {
           const payload = await decryptPasswordEntry(key, { userId: user.uid, vaultId }, entry);
+          const accounts = getEntryAccounts(payload);
           return {
             id: entry.id,
             ...payload,
+            accounts,
             createdAt: entry.createdAt,
             updatedAt: entry.updatedAt,
           };
@@ -522,6 +625,7 @@ export function PasswordVault({ user }: { user: User }) {
             password: '',
             notes: '',
             category: 'other' as PasswordCategory,
+            accounts: [{ id: 'error', label: '', username: '', password: '', notes: '' }],
             createdAt: entry.createdAt,
             updatedAt: entry.updatedAt,
             decryptionError: true,
@@ -1127,6 +1231,7 @@ export function PasswordVault({ user }: { user: User }) {
                 password: item.password,
                 notes: item.notes,
                 category: item.category,
+                accounts: item.accounts,
               }
             );
             return {
@@ -1180,11 +1285,38 @@ export function PasswordVault({ user }: { user: User }) {
     }
   }
 
+  const quickAddTarget = useMemo(
+    () =>
+      quickAddTargetId
+        ? (items.find((it) => it.id === quickAddTargetId && !it.decryptionError) ?? null)
+        : null,
+    [items, quickAddTargetId]
+  );
+
+  const duplicateServiceMatch = useMemo(() => {
+    if (!modalOpen || editingId) return null;
+    const normalizedTitle = form.title.trim().toLowerCase();
+    const normalizedHost = extractNormalizedHost(form.website);
+    if (!normalizedTitle && !normalizedHost) return null;
+    return (
+      items.find((it) => {
+        if (it.decryptionError || it.accounts.length >= MAX_ACCOUNTS_PER_ENTRY) return false;
+        if (normalizedTitle && it.title.trim().toLowerCase() === normalizedTitle) return true;
+        if (normalizedHost) {
+          const itemHost = extractNormalizedHost(it.website);
+          if (itemHost && itemHost === normalizedHost) return true;
+        }
+        return false;
+      }) ?? null
+    );
+  }, [modalOpen, editingId, form.title, form.website, items]);
+
   function openAddModal() {
     setEditingId(null);
-    setForm(EMPTY_FORM);
-    setShowFormPw(false);
-    setShowGenerator(false);
+    setForm(createEmptyServiceForm());
+    setRevealedFormAccountIds(new Set());
+    setGeneratorAccountId(null);
+    setConfirmRemoveAccountId(null);
     setError(null);
     setModalOpen(true);
   }
@@ -1194,29 +1326,128 @@ export function PasswordVault({ user }: { user: User }) {
     setForm({
       title: item.title,
       website: item.website,
-      username: item.username,
-      password: item.password,
       notes: item.notes,
       category: item.category,
+      accounts: item.accounts.map((acc) => ({ ...acc })),
     });
-    setShowFormPw(false);
-    setShowGenerator(false);
+    setRevealedFormAccountIds(new Set());
+    setGeneratorAccountId(null);
+    setConfirmRemoveAccountId(null);
     setError(null);
     setModalOpen(true);
+  }
+
+  function openQuickAddModal(
+    item: DecryptedPasswordItem,
+    prefill?: Partial<QuickAddAccountFormState>
+  ) {
+    if (item.decryptionError) return;
+    if (item.accounts.length >= MAX_ACCOUNTS_PER_ENTRY) {
+      setError(`"${item.title}" already has the maximum of ${MAX_ACCOUNTS_PER_ENTRY} accounts.`);
+      return;
+    }
+    setQuickAddTargetId(item.id);
+    setQuickAddForm({
+      label: prefill?.label ?? '',
+      username: prefill?.username ?? '',
+      password: prefill?.password ?? '',
+      notes: prefill?.notes ?? '',
+    });
+    setQuickAddShowPw(false);
+    setQuickAddShowGen(false);
+    setError(null);
+  }
+
+  function switchNewModalToQuickAdd(target: DecryptedPasswordItem) {
+    const draft = form.accounts[0];
+    closeModal();
+    openQuickAddModal(target, {
+      label: draft?.label ?? '',
+      username: draft?.username ?? '',
+      password: draft?.password ?? '',
+      notes: draft?.notes || form.notes,
+    });
+  }
+
+  function updateFormAccount(
+    accountId: string,
+    patch: Partial<Omit<VaultAccountCredential, 'id'>>
+  ) {
+    setForm((prev) => ({
+      ...prev,
+      accounts: prev.accounts.map((acc) => (acc.id === accountId ? { ...acc, ...patch } : acc)),
+    }));
+  }
+
+  function addAccountRowInForm() {
+    if (form.accounts.length >= MAX_ACCOUNTS_PER_ENTRY) {
+      setError(`A single service card can hold at most ${MAX_ACCOUNTS_PER_ENTRY} accounts.`);
+      return;
+    }
+    setError(null);
+    setForm((prev) => ({
+      ...prev,
+      accounts: [...prev.accounts, createEmptyAccount()],
+    }));
+  }
+
+  function removeAccountRowInForm(accountId: string) {
+    if (form.accounts.length <= 1) return;
+    setForm((prev) => ({
+      ...prev,
+      accounts: prev.accounts.filter((acc) => acc.id !== accountId),
+    }));
+    setRevealedFormAccountIds((prev) => {
+      if (!prev.has(accountId)) return prev;
+      const next = new Set(prev);
+      next.delete(accountId);
+      return next;
+    });
+    if (generatorAccountId === accountId) {
+      setGeneratorAccountId(null);
+    }
+    if (confirmRemoveAccountId === accountId) {
+      setConfirmRemoveAccountId(null);
+    }
+  }
+
+  function toggleRevealFormAccount(accountId: string) {
+    setRevealedFormAccountIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(accountId)) next.delete(accountId);
+      else next.add(accountId);
+      return next;
+    });
   }
 
   async function handleSaveEntry(e: FormEvent) {
     e.preventDefault();
     if (savingRef.current || !vaultKey || !config) return;
-    if (!form.title.trim() || !form.username.trim() || !form.password) {
-      setError('Account name, username/email, and password are required.');
+    if (!form.title.trim()) {
+      setError('Account / app name is required.');
       return;
+    }
+    if (form.accounts.length === 0) {
+      setError('At least one account is required.');
+      return;
+    }
+    for (let i = 0; i < form.accounts.length; i += 1) {
+      const acc = form.accounts[i]!;
+      if (!acc.username.trim() || !acc.password) {
+        setError(
+          form.accounts.length === 1
+            ? 'Username/email and password are required.'
+            : `Account ${i + 1} requires both a username/email and password.`
+        );
+        return;
+      }
     }
 
     const epoch = lockEpochRef.current;
     const activeVaultId = config.vaultId;
     const activeVersion: 1 | 2 = config.version === 1 ? 1 : 2;
     const targetEditId = editingId;
+    const primary = form.accounts[0]!;
 
     savingRef.current = true;
     setSavingEntry(true);
@@ -1231,7 +1462,15 @@ export function PasswordVault({ user }: { user: User }) {
           entryId: targetEditId ?? undefined,
           version: activeVersion,
         },
-        form
+        {
+          title: form.title,
+          website: form.website,
+          username: primary.username,
+          password: primary.password,
+          notes: form.notes,
+          category: form.category,
+          accounts: form.accounts,
+        }
       );
 
       if (targetEditId) {
@@ -1250,19 +1489,40 @@ export function PasswordVault({ user }: { user: User }) {
         );
         if (!mountedRef.current || epoch !== lockEpochRef.current) return;
 
+        const normalizedAccounts = getEntryAccounts(decrypted);
         setItems((prev) =>
           prev.map((it) =>
             it.id === targetEditId
               ? {
                   id: entry.id,
                   ...decrypted,
+                  accounts: normalizedAccounts,
                   createdAt: entry.createdAt,
                   updatedAt: entry.updatedAt,
                 }
               : it
           )
         );
-        setNotice('Encrypted login updated with a fresh AES-GCM nonce.');
+        setActiveAccountByEntry((prev) => {
+          const currentId = prev[targetEditId];
+          if (currentId && normalizedAccounts.some((a) => a.id === currentId)) return prev;
+          return { ...prev, [targetEditId]: normalizedAccounts[0]!.id };
+        });
+        setRevealedIds((prev) => {
+          const prefix = `${targetEditId}:`;
+          let changed = false;
+          const next = new Set<string>();
+          for (const key of prev) {
+            if (key.startsWith(prefix)) changed = true;
+            else next.add(key);
+          }
+          return changed ? next : prev;
+        });
+        setNotice(
+          normalizedAccounts.length > 1
+            ? `Updated ${decrypted.title} (${normalizedAccounts.length} accounts) with a fresh AES-GCM nonce.`
+            : 'Encrypted login updated with a fresh AES-GCM nonce.'
+        );
       } else {
         const { entry } = await createEncryptedPasswordEntry(user, encrypted);
         if (!mountedRef.current || epoch !== lockEpochRef.current) return;
@@ -1274,17 +1534,23 @@ export function PasswordVault({ user }: { user: User }) {
         );
         if (!mountedRef.current || epoch !== lockEpochRef.current) return;
 
+        const normalizedAccounts = getEntryAccounts(decrypted);
         setItems((prev) => [
           {
             id: entry.id,
             ...decrypted,
+            accounts: normalizedAccounts,
             createdAt: entry.createdAt,
             updatedAt: entry.updatedAt,
           },
           ...prev,
         ]);
         setTotalEntryCount((c) => c + 1);
-        setNotice('Encrypted login saved to your Password Vault.');
+        setNotice(
+          normalizedAccounts.length > 1
+            ? `Saved ${decrypted.title} with ${normalizedAccounts.length} encrypted accounts.`
+            : 'Encrypted login saved to your Password Vault.'
+        );
       }
 
       closeModal();
@@ -1301,6 +1567,117 @@ export function PasswordVault({ user }: { user: User }) {
     }
   }
 
+  async function handleQuickAddAccount(e: FormEvent) {
+    e.preventDefault();
+    if (savingRef.current || !vaultKey || !config || !quickAddTarget) return;
+
+    if (!quickAddForm.username.trim() || !quickAddForm.password) {
+      setError('Email or username and password are required.');
+      return;
+    }
+    if (quickAddTarget.accounts.length >= MAX_ACCOUNTS_PER_ENTRY) {
+      setError(`"${quickAddTarget.title}" already has the maximum of ${MAX_ACCOUNTS_PER_ENTRY} accounts.`);
+      return;
+    }
+
+    const epoch = lockEpochRef.current;
+    const activeVaultId = config.vaultId;
+    const activeVersion: 1 | 2 = config.version === 1 ? 1 : 2;
+    const targetId = quickAddTarget.id;
+    const newAccount: VaultAccountCredential = {
+      id: createVaultAccountId(),
+      label: quickAddForm.label.trim().slice(0, MAX_ACCOUNT_LABEL_LENGTH),
+      username: quickAddForm.username.trim().slice(0, 200),
+      password: quickAddForm.password.slice(0, 512),
+      notes: quickAddForm.notes.trim().slice(0, MAX_ACCOUNT_NOTES_LENGTH),
+    };
+    const nextAccounts = [...quickAddTarget.accounts, newAccount];
+
+    savingRef.current = true;
+    setSavingEntry(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const encrypted = await encryptPasswordEntry(
+        vaultKey,
+        {
+          userId: user.uid,
+          vaultId: activeVaultId,
+          entryId: targetId,
+          version: activeVersion,
+        },
+        {
+          title: quickAddTarget.title,
+          website: quickAddTarget.website,
+          username: nextAccounts[0]!.username,
+          password: nextAccounts[0]!.password,
+          notes: quickAddTarget.notes,
+          category: quickAddTarget.category,
+          accounts: nextAccounts,
+        }
+      );
+
+      const { entry } = await updateEncryptedPasswordEntry(user, targetId, {
+        vaultId: encrypted.vaultId,
+        iv: encrypted.iv,
+        ciphertext: encrypted.ciphertext,
+        version: encrypted.version,
+      });
+      if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+
+      const decrypted = await decryptPasswordEntry(
+        vaultKey,
+        { userId: user.uid, vaultId: activeVaultId },
+        entry
+      );
+      if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+
+      const normalizedAccounts = getEntryAccounts(decrypted);
+      const addedAccount =
+        normalizedAccounts.find((a) => a.id === newAccount.id) ??
+        normalizedAccounts[normalizedAccounts.length - 1]!;
+
+      setItems((prev) =>
+        prev.map((it) =>
+          it.id === targetId
+            ? {
+                id: entry.id,
+                ...decrypted,
+                accounts: normalizedAccounts,
+                createdAt: entry.createdAt,
+                updatedAt: entry.updatedAt,
+              }
+            : it
+        )
+      );
+      setActiveAccountByEntry((prev) => ({ ...prev, [targetId]: addedAccount.id }));
+      setRevealedIds((prev) => {
+        const prefix = `${targetId}:`;
+        let changed = false;
+        const next = new Set<string>();
+        for (const key of prev) {
+          if (key.startsWith(prefix)) changed = true;
+          else next.add(key);
+        }
+        return changed ? next : prev;
+      });
+      closeQuickAddModal();
+      setNotice(
+        `Added account to ${decrypted.title} (${normalizedAccounts.length} accounts total in this card).`
+      );
+    } catch (err) {
+      if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+      if (err instanceof ApiClientError && err.code === 'VAULT_EPOCH_MISMATCH') {
+        lockVault('Your Password Vault was updated on another device. Please unlock again.');
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to add account to card');
+    } finally {
+      savingRef.current = false;
+      if (mountedRef.current) setSavingEntry(false);
+    }
+  }
+
   async function handleDeleteEntry(id: string) {
     const epoch = lockEpochRef.current;
     setMutatingId(id);
@@ -1310,9 +1687,25 @@ export function PasswordVault({ user }: { user: User }) {
       await deleteEncryptedPasswordEntry(user, id);
       if (!mountedRef.current || epoch !== lockEpochRef.current) return;
       setItems((prev) => prev.filter((it) => it.id !== id));
+      setActiveAccountByEntry((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      setRevealedIds((prev) => {
+        const prefix = `${id}:`;
+        let changed = false;
+        const next = new Set<string>();
+        for (const key of prev) {
+          if (key.startsWith(prefix)) changed = true;
+          else next.add(key);
+        }
+        return changed ? next : prev;
+      });
       setTotalEntryCount((c) => Math.max(0, c - 1));
       setConfirmDeleteId(null);
-      setNotice('Password entry permanently deleted.');
+      setNotice('Service card permanently deleted.');
     } catch (err) {
       if (!mountedRef.current || epoch !== lockEpochRef.current) return;
       setError(err instanceof Error ? err.message : 'Failed to delete entry');
@@ -1357,16 +1750,32 @@ export function PasswordVault({ user }: { user: User }) {
     }
   }
 
-  function toggleReveal(id: string) {
+  function selectCardAccount(entryId: string, accountId: string) {
+    setActiveAccountByEntry((prev) => ({ ...prev, [entryId]: accountId }));
+    // Auto-hide any previously revealed password on this card when switching accounts
+    setRevealedIds((prev) => {
+      const prefix = `${entryId}:`;
+      let changed = false;
+      const next = new Set<string>();
+      for (const key of prev) {
+        if (key.startsWith(prefix)) changed = true;
+        else next.add(key);
+      }
+      return changed ? next : prev;
+    });
+  }
+
+  function toggleReveal(entryId: string, accountId: string) {
+    const compositeKey = `${entryId}:${accountId}`;
     setRevealedIds((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
+      if (next.has(compositeKey)) next.delete(compositeKey);
+      else next.add(compositeKey);
       return next;
     });
   }
 
-  function handleGeneratePassword() {
+  function generatePasswordForAccount(accountId: string) {
     const generated = generateStrongPassword({
       length: genLength,
       uppercase: genUpper,
@@ -1374,8 +1783,24 @@ export function PasswordVault({ user }: { user: User }) {
       numbers: genNumbers,
       symbols: genSymbols,
     });
-    setForm((prev) => ({ ...prev, password: generated }));
-    setShowFormPw(true);
+    updateFormAccount(accountId, { password: generated });
+    setRevealedFormAccountIds((prev) => {
+      const next = new Set(prev);
+      next.add(accountId);
+      return next;
+    });
+  }
+
+  function generatePasswordForQuickAdd() {
+    const generated = generateStrongPassword({
+      length: genLength,
+      uppercase: genUpper,
+      lowercase: genLower,
+      numbers: genNumbers,
+      symbols: genSymbols,
+    });
+    setQuickAddForm((prev) => ({ ...prev, password: generated }));
+    setQuickAddShowPw(true);
   }
 
   const filteredItems = useMemo(() => {
@@ -1385,16 +1810,21 @@ export function PasswordVault({ user }: { user: User }) {
       if (!q) return true;
       return (
         item.title.toLowerCase().includes(q) ||
-        item.username.toLowerCase().includes(q) ||
         item.website.toLowerCase().includes(q) ||
-        item.notes.toLowerCase().includes(q)
+        item.notes.toLowerCase().includes(q) ||
+        item.accounts.some((acc) => accountMatchesQuery(acc, q))
       );
     });
   }, [items, search, categoryFilter]);
 
+  const totalAccountCount = useMemo(
+    () => items.reduce((sum, it) => sum + (it.decryptionError ? 0 : it.accounts.length), 0),
+    [items]
+  );
+
   const masterStrength = evaluatePasswordStrength(passphrase);
   const recoverStrength = evaluatePasswordStrength(recoverNewPassphrase);
-  const formStrength = evaluatePasswordStrength(form.password);
+  const quickAddStrength = evaluatePasswordStrength(quickAddForm.password);
 
   if (loading) {
     return (
@@ -2203,12 +2633,18 @@ export function PasswordVault({ user }: { user: User }) {
                 autoComplete="off"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search Facebook, Google, email, website…"
+                placeholder="Search service, username, label, website…"
                 className="w-full rounded-xl border border-slate-800 bg-slate-900 py-2 pl-9 pr-3 text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
               />
             </div>
 
-            <div className="flex flex-wrap gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {items.length > 0 ? (
+                <span className="mr-1 rounded-full border border-slate-800 bg-slate-950 px-2.5 py-1 font-mono text-[11px] text-slate-400">
+                  {items.length} {items.length === 1 ? 'service' : 'services'} ·{' '}
+                  {totalAccountCount} {totalAccountCount === 1 ? 'account' : 'accounts'}
+                </span>
+              ) : null}
               {CATEGORIES.map((cat) => (
                 <button
                   key={cat.id}
@@ -2252,10 +2688,16 @@ export function PasswordVault({ user }: { user: User }) {
           ) : (
             <div className="grid gap-4 md:grid-cols-2">
               {filteredItems.map((item) => {
-                const isRevealed = revealedIds.has(item.id);
+                const activeAccount = resolveActiveAccount(item, activeAccountByEntry, search);
+                const revealKey = `${item.id}:${activeAccount.id}`;
+                const isRevealed = revealedIds.has(revealKey);
                 const safeHref = sanitizeExternalHttpUrl(item.website);
                 const isDeleting = confirmDeleteId === item.id;
                 const isBusy = mutatingId === item.id;
+                const accountCount = item.accounts.length;
+                const atAccountLimit = accountCount >= MAX_ACCOUNTS_PER_ENTRY;
+                const userCopyKey = `user:${item.id}:${activeAccount.id}`;
+                const pwCopyKey = `pw:${item.id}:${activeAccount.id}`;
 
                 return (
                   <div
@@ -2269,7 +2711,7 @@ export function PasswordVault({ user }: { user: User }) {
                             {(item.title.trim()[0] ?? '?').toUpperCase()}
                           </div>
                           <div className="min-w-0">
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <h3 className="truncate text-sm font-semibold text-white">
                                 {item.title}
                               </h3>
@@ -2278,6 +2720,11 @@ export function PasswordVault({ user }: { user: User }) {
                               >
                                 {item.category}
                               </span>
+                              {!item.decryptionError && accountCount > 1 ? (
+                                <span className="shrink-0 rounded-full border border-indigo-500/30 bg-indigo-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-indigo-200">
+                                  {accountCount} accounts
+                                </span>
+                              ) : null}
                             </div>
                             {safeHref ? (
                               <a
@@ -2299,18 +2746,36 @@ export function PasswordVault({ user }: { user: User }) {
 
                         <div className="flex shrink-0 items-center gap-1">
                           {!item.decryptionError ? (
-                            <button
-                              type="button"
-                              onClick={() => openEditModal(item)}
-                              aria-label={`Edit ${item.title}`}
-                              className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-white"
-                            >
-                              <Edit3 className="h-3.5 w-3.5" />
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                disabled={atAccountLimit}
+                                onClick={() => openQuickAddModal(item)}
+                                title={
+                                  atAccountLimit
+                                    ? `Maximum of ${MAX_ACCOUNTS_PER_ENTRY} accounts reached`
+                                    : `Add another account to ${item.title}`
+                                }
+                                aria-label={`Add another account to ${item.title}`}
+                                className="rounded-lg p-1.5 text-slate-400 transition hover:bg-indigo-500/15 hover:text-indigo-300 disabled:cursor-not-allowed disabled:opacity-35"
+                              >
+                                <UserPlus className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(item)}
+                                title={`Edit ${item.title}`}
+                                aria-label={`Edit ${item.title}`}
+                                className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-white"
+                              >
+                                <Edit3 className="h-3.5 w-3.5" />
+                              </button>
+                            </>
                           ) : null}
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteId(isDeleting ? null : item.id)}
+                            title={`Delete ${item.title}`}
                             aria-label={`Delete ${item.title}`}
                             className="rounded-lg p-1.5 text-slate-400 transition hover:bg-rose-500/15 hover:text-rose-300"
                           >
@@ -2321,21 +2786,77 @@ export function PasswordVault({ user }: { user: User }) {
 
                       {!item.decryptionError ? (
                         <div className="mt-4 space-y-2.5">
+                          {/* Compact Account Switcher Pills (only shown when a card has 2+ accounts) */}
+                          {accountCount > 1 ? (
+                            <div
+                              role="tablist"
+                              aria-label={`${item.title} accounts`}
+                              className="flex items-center gap-1.5 overflow-x-auto pb-0.5"
+                            >
+                              {item.accounts.map((acc, idx) => {
+                                const isActive = acc.id === activeAccount.id;
+                                const pillText =
+                                  acc.label || acc.username || `Account ${idx + 1}`;
+                                return (
+                                  <button
+                                    key={acc.id}
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={isActive}
+                                    title={
+                                      acc.label && acc.username
+                                        ? `${acc.label} (${acc.username})`
+                                        : pillText
+                                    }
+                                    onClick={() => selectCardAccount(item.id, acc.id)}
+                                    className={`max-w-[165px] shrink-0 truncate rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                                      isActive
+                                        ? 'border-indigo-400/60 bg-indigo-500/20 text-indigo-100'
+                                        : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                                    }`}
+                                  >
+                                    {pillText}
+                                  </button>
+                                );
+                              })}
+                              {!atAccountLimit ? (
+                                <button
+                                  type="button"
+                                  onClick={() => openQuickAddModal(item)}
+                                  title={`Add another account to ${item.title}`}
+                                  aria-label={`Add another account to ${item.title}`}
+                                  className="inline-flex shrink-0 items-center gap-0.5 rounded-lg border border-dashed border-slate-700 bg-slate-900/40 px-2 py-1 text-[11px] text-slate-400 transition hover:border-indigo-400/50 hover:text-indigo-200"
+                                >
+                                  <Plus className="h-3 w-3" />
+                                </button>
+                              ) : null}
+                            </div>
+                          ) : null}
+
                           <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-800/90 bg-slate-900/60 px-3 py-2">
                             <div className="min-w-0">
-                              <span className="block text-[10px] uppercase tracking-wider text-slate-500">
-                                Email / Username
-                              </span>
-                              <p className="truncate text-xs text-slate-200">{item.username}</p>
+                              <div className="flex items-center gap-1.5">
+                                <span className="block text-[10px] uppercase tracking-wider text-slate-500">
+                                  Email / Username
+                                </span>
+                                {activeAccount.label ? (
+                                  <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[9px] font-medium text-indigo-300">
+                                    {activeAccount.label}
+                                  </span>
+                                ) : null}
+                              </div>
+                              <p className="truncate text-xs text-slate-200">
+                                {activeAccount.username}
+                              </p>
                             </div>
                             <button
                               type="button"
                               onClick={() =>
-                                void copyToClipboard(`user:${item.id}`, item.username, false)
+                                void copyToClipboard(userCopyKey, activeAccount.username, false)
                               }
                               className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-800 hover:text-white"
                             >
-                              {copiedKey === `user:${item.id}` ? (
+                              {copiedKey === userCopyKey ? (
                                 <>
                                   <Check className="h-3 w-3 text-emerald-400" />
                                   Copied
@@ -2355,13 +2876,13 @@ export function PasswordVault({ user }: { user: User }) {
                                 Password
                               </span>
                               <p className="truncate font-mono text-xs text-white">
-                                {isRevealed ? item.password : '••••••••••••••••'}
+                                {isRevealed ? activeAccount.password : '••••••••••••••••'}
                               </p>
                             </div>
                             <div className="flex shrink-0 items-center gap-1">
                               <button
                                 type="button"
-                                onClick={() => toggleReveal(item.id)}
+                                onClick={() => toggleReveal(item.id, activeAccount.id)}
                                 aria-label={isRevealed ? 'Hide password' : 'Show password'}
                                 className="rounded-lg border border-slate-700 bg-slate-900 p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
                               >
@@ -2374,11 +2895,11 @@ export function PasswordVault({ user }: { user: User }) {
                               <button
                                 type="button"
                                 onClick={() =>
-                                  void copyToClipboard(`pw:${item.id}`, item.password, true)
+                                  void copyToClipboard(pwCopyKey, activeAccount.password, true)
                                 }
                                 className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/35 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/25"
                               >
-                                {copiedKey === `pw:${item.id}` ? (
+                                {copiedKey === pwCopyKey ? (
                                   <>
                                     <Check className="h-3 w-3 text-emerald-400" />
                                     Copied (30s)
@@ -2393,6 +2914,12 @@ export function PasswordVault({ user }: { user: User }) {
                             </div>
                           </div>
 
+                          {activeAccount.notes ? (
+                            <p className="rounded-xl border border-indigo-500/20 bg-indigo-500/[0.04] px-3 py-2 text-[11px] leading-relaxed text-slate-300">
+                              {activeAccount.notes}
+                            </p>
+                          ) : null}
+
                           {item.notes ? (
                             <p className="rounded-xl border border-slate-800/70 bg-black/30 px-3 py-2 text-[11px] leading-relaxed text-slate-400">
                               {item.notes}
@@ -2404,8 +2931,12 @@ export function PasswordVault({ user }: { user: User }) {
 
                     {isDeleting ? (
                       <div className="mt-4 flex items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs">
-                        <span className="text-rose-200">Delete permanently?</span>
-                        <div className="flex gap-1.5">
+                        <span className="text-rose-200">
+                          {accountCount > 1
+                            ? `Delete ${item.title} and all ${accountCount} accounts permanently?`
+                            : 'Delete permanently?'}
+                        </span>
+                        <div className="flex shrink-0 gap-1.5">
                           <button
                             type="button"
                             disabled={isBusy}
@@ -2432,18 +2963,18 @@ export function PasswordVault({ user }: { user: User }) {
         </div>
       )}
 
-      {/* Add / Edit Password Modal */}
+      {/* Add / Edit Service Card Modal (supports multiple accounts inside one uniform card) */}
       {modalOpen ? (
         <div
           role="dialog"
           aria-modal="true"
-          aria-label={editingId ? 'Edit saved password' : 'Add new password'}
+          aria-label={editingId ? 'Edit saved service' : 'Add new password'}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
         >
           <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-3xl border border-slate-800 bg-slate-950 p-6 shadow-2xl">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-white">
-                {editingId ? 'Edit Encrypted Login' : 'Save New Password'}
+                {editingId ? 'Edit Service & Accounts' : 'Save New Password'}
               </h3>
               <button
                 type="button"
@@ -2505,7 +3036,7 @@ export function PasswordVault({ user }: { user: User }) {
                     autoComplete="off"
                     value={form.title}
                     onChange={(e) => setForm((prev) => ({ ...prev, title: e.target.value }))}
-                    placeholder="e.g. Facebook, Google"
+                    placeholder="e.g. Facebook, Google, Chess"
                     className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
                   />
                 </div>
@@ -2536,6 +3067,25 @@ export function PasswordVault({ user }: { user: User }) {
                 </div>
               </div>
 
+              {duplicateServiceMatch ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-500/35 bg-indigo-500/10 px-3.5 py-2.5 text-xs text-indigo-100">
+                  <p className="min-w-0 flex-1 leading-relaxed">
+                    You already have a <strong className="text-white">{duplicateServiceMatch.title}</strong>{' '}
+                    card ({duplicateServiceMatch.accounts.length}{' '}
+                    {duplicateServiceMatch.accounts.length === 1 ? 'account' : 'accounts'}). Add this
+                    login inside it to keep your vault uniform?
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => switchNewModalToQuickAdd(duplicateServiceMatch)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white transition hover:bg-indigo-500"
+                  >
+                    <UserPlus className="h-3.5 w-3.5" />
+                    Add to {duplicateServiceMatch.title}
+                  </button>
+                </div>
+              ) : null}
+
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-300" htmlFor="pw-site">
                   Website URL (optional)
@@ -2552,86 +3102,494 @@ export function PasswordVault({ user }: { user: User }) {
                 />
               </div>
 
+              {/* Accounts List */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-slate-300">
+                    {form.accounts.length > 1
+                      ? `Accounts (${form.accounts.length} / ${MAX_ACCOUNTS_PER_ENTRY})`
+                      : 'Account Credentials'}
+                  </span>
+                  {form.accounts.length < MAX_ACCOUNTS_PER_ENTRY ? (
+                    <button
+                      type="button"
+                      onClick={addAccountRowInForm}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-400 hover:text-indigo-300"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Add Another Account
+                    </button>
+                  ) : null}
+                </div>
+
+                {form.accounts.map((acc, idx) => {
+                  const isPwVisible = revealedFormAccountIds.has(acc.id);
+                  const isGenOpen = generatorAccountId === acc.id;
+                  const accStrength = evaluatePasswordStrength(acc.password);
+                  const isConfirmingRemove = confirmRemoveAccountId === acc.id;
+                  const isBlankAccount =
+                    !acc.label.trim() && !acc.username.trim() && !acc.password && !acc.notes.trim();
+
+                  return (
+                    <div
+                      key={acc.id}
+                      className="space-y-3 rounded-2xl border border-slate-800/90 bg-slate-900/40 p-3.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-slate-300">
+                          {form.accounts.length > 1
+                            ? `Account ${idx + 1}${acc.label ? ` · ${acc.label}` : ''}`
+                            : 'Primary Account'}
+                        </span>
+                        {form.accounts.length > 1 ? (
+                          isConfirmingRemove ? (
+                            <div className="flex items-center gap-1.5 text-[11px]">
+                              <span className="text-rose-300">Remove account?</span>
+                              <button
+                                type="button"
+                                onClick={() => removeAccountRowInForm(acc.id)}
+                                className="rounded bg-rose-600 px-2 py-0.5 font-semibold text-white hover:bg-rose-500"
+                              >
+                                Remove
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmRemoveAccountId(null)}
+                                className="rounded px-1.5 py-0.5 text-slate-400 hover:text-white"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isBlankAccount) removeAccountRowInForm(acc.id);
+                                else setConfirmRemoveAccountId(acc.id);
+                              }}
+                              aria-label={`Remove account ${idx + 1}`}
+                              className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] text-slate-400 hover:bg-rose-500/15 hover:text-rose-300"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              Remove
+                            </button>
+                          )
+                        ) : null}
+                      </div>
+
+                      <div className="grid gap-2.5 sm:grid-cols-2">
+                        <div>
+                          <label
+                            className="mb-1 block text-[11px] font-medium text-slate-400"
+                            htmlFor={`pw-label-${acc.id}`}
+                          >
+                            Label (optional)
+                          </label>
+                          <input
+                            id={`pw-label-${acc.id}`}
+                            type="text"
+                            maxLength={MAX_ACCOUNT_LABEL_LENGTH}
+                            autoComplete="off"
+                            value={acc.label}
+                            onChange={(e) =>
+                              updateFormAccount(acc.id, { label: e.target.value })
+                            }
+                            placeholder={idx === 0 ? 'e.g. Main' : 'e.g. Alt, Second'}
+                            className="w-full rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            className="mb-1 block text-[11px] font-medium text-slate-400"
+                            htmlFor={`pw-user-${acc.id}`}
+                          >
+                            Email or Username *
+                          </label>
+                          <input
+                            id={`pw-user-${acc.id}`}
+                            type="text"
+                            required
+                            maxLength={200}
+                            autoComplete="off"
+                            data-1p-ignore="true"
+                            data-lpignore="true"
+                            value={acc.username}
+                            onChange={(e) =>
+                              updateFormAccount(acc.id, { username: e.target.value })
+                            }
+                            placeholder="you@gmail.com"
+                            className="w-full rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <div className="mb-1 flex items-center justify-between">
+                          <label
+                            className="text-[11px] font-medium text-slate-400"
+                            htmlFor={`pw-secret-${acc.id}`}
+                          >
+                            Password *
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextOpen = !isGenOpen;
+                              setGeneratorAccountId(nextOpen ? acc.id : null);
+                              if (nextOpen && !acc.password) {
+                                generatePasswordForAccount(acc.id);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-400 hover:text-indigo-300"
+                          >
+                            <Sparkles className="h-3 w-3" />
+                            {isGenOpen ? 'Hide Generator' : 'Generate Strong Password'}
+                          </button>
+                        </div>
+
+                        <div className="relative">
+                          <input
+                            id={`pw-secret-${acc.id}`}
+                            type={isPwVisible ? 'text' : 'password'}
+                            required
+                            maxLength={512}
+                            autoComplete="off"
+                            data-1p-ignore="true"
+                            data-lpignore="true"
+                            value={acc.password}
+                            onChange={(e) =>
+                              updateFormAccount(acc.id, { password: e.target.value })
+                            }
+                            placeholder="Enter or generate password"
+                            className="w-full rounded-xl border border-slate-800 bg-slate-950 py-2 pl-3 pr-10 font-mono text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => toggleRevealFormAccount(acc.id)}
+                            aria-label={isPwVisible ? 'Hide password' : 'Show password'}
+                            className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                          >
+                            {isPwVisible ? (
+                              <EyeOff className="h-4 w-4" />
+                            ) : (
+                              <Eye className="h-4 w-4" />
+                            )}
+                          </button>
+                        </div>
+
+                        {acc.password ? (
+                          <div className="mt-2 flex items-center gap-2">
+                            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-800">
+                              <div
+                                className={`h-full rounded-full ${strengthBarColor(accStrength.score)}`}
+                                style={{
+                                  width: `${Math.max(15, (accStrength.score / 4) * 100)}%`,
+                                }}
+                              />
+                            </div>
+                            <span className="text-[10px] text-slate-400">{accStrength.label}</span>
+                          </div>
+                        ) : null}
+
+                        {isGenOpen ? (
+                          <div className="mt-3 space-y-3 rounded-xl border border-indigo-500/25 bg-indigo-500/[0.06] p-3">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span className="text-slate-300">Length: {genLength} chars</span>
+                              <button
+                                type="button"
+                                onClick={() => generatePasswordForAccount(acc.id)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-500"
+                              >
+                                <RefreshCw className="h-3 w-3" />
+                                Regenerate
+                              </button>
+                            </div>
+                            <input
+                              type="range"
+                              min={12}
+                              max={40}
+                              value={genLength}
+                              onChange={(e) => setGenLength(Number(e.target.value))}
+                              className="w-full accent-indigo-500"
+                            />
+                            <div className="flex flex-wrap gap-3 text-[11px] text-slate-300">
+                              <label className="flex items-center gap-1.5">
+                                <input
+                                  type="checkbox"
+                                  checked={genUpper}
+                                  onChange={(e) => setGenUpper(e.target.checked)}
+                                  className="accent-indigo-500"
+                                />
+                                A–Z
+                              </label>
+                              <label className="flex items-center gap-1.5">
+                                <input
+                                  type="checkbox"
+                                  checked={genLower}
+                                  onChange={(e) => setGenLower(e.target.checked)}
+                                  className="accent-indigo-500"
+                                />
+                                a–z
+                              </label>
+                              <label className="flex items-center gap-1.5">
+                                <input
+                                  type="checkbox"
+                                  checked={genNumbers}
+                                  onChange={(e) => setGenNumbers(e.target.checked)}
+                                  className="accent-indigo-500"
+                                />
+                                0–9
+                              </label>
+                              <label className="flex items-center gap-1.5">
+                                <input
+                                  type="checkbox"
+                                  checked={genSymbols}
+                                  onChange={(e) => setGenSymbols(e.target.checked)}
+                                  className="accent-indigo-500"
+                                />
+                                Symbols
+                              </label>
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+
+                      {form.accounts.length > 1 || acc.notes ? (
+                        <div>
+                          <label
+                            className="mb-1 block text-[11px] font-medium text-slate-400"
+                            htmlFor={`pw-acc-note-${acc.id}`}
+                          >
+                            Account Note (optional)
+                          </label>
+                          <input
+                            id={`pw-acc-note-${acc.id}`}
+                            type="text"
+                            maxLength={MAX_ACCOUNT_NOTES_LENGTH}
+                            autoComplete="off"
+                            value={acc.notes}
+                            onChange={(e) =>
+                              updateFormAccount(acc.id, { notes: e.target.value })
+                            }
+                            placeholder="Optional note just for this account…"
+                            className="w-full rounded-xl border border-slate-800 bg-slate-950 px-3 py-1.5 text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-300" htmlFor="pw-user">
+                <label className="mb-1 block text-xs font-medium text-slate-300" htmlFor="pw-notes">
+                  Shared Service Notes (optional, also encrypted)
+                </label>
+                <textarea
+                  id="pw-notes"
+                  rows={2}
+                  maxLength={2000}
+                  value={form.notes}
+                  onChange={(e) => setForm((prev) => ({ ...prev, notes: e.target.value }))}
+                  placeholder="Security hints, recovery notes…"
+                  className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={closeModal}
+                  className="rounded-xl border border-slate-800 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-slate-900"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEntry}
+                  className="rounded-xl bg-indigo-600 px-5 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                >
+                  {savingEntry
+                    ? 'Encrypting & Saving…'
+                    : editingId
+                      ? 'Save Changes'
+                      : 'Encrypt & Save'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Quick "Add Account to Existing Service" Modal */}
+      {quickAddTarget ? (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Add account to ${quickAddTarget.title}`}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+        >
+          <div className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-3xl border border-slate-800 bg-slate-950 p-6 shadow-2xl">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-indigo-500/25 bg-indigo-500/15 text-xs font-bold uppercase text-indigo-200">
+                  {(quickAddTarget.title.trim()[0] ?? '?').toUpperCase()}
+                </div>
+                <div className="min-w-0">
+                  <h3 className="truncate text-sm font-semibold text-white">
+                    Add Account to {quickAddTarget.title}
+                  </h3>
+                  <p className="truncate text-[11px] text-slate-400">
+                    Currently {quickAddTarget.accounts.length}{' '}
+                    {quickAddTarget.accounts.length === 1 ? 'account' : 'accounts'} in this card
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={closeQuickAddModal}
+                aria-label="Close modal"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {error ? (
+              <div
+                role="alert"
+                className="mt-4 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"
+              >
+                {error}
+              </div>
+            ) : null}
+
+            <form
+              autoComplete="off"
+              onSubmit={(e) => void handleQuickAddAccount(e)}
+              className="mt-5 space-y-4"
+            >
+              <div>
+                <label
+                  className="mb-1 block text-xs font-medium text-slate-300"
+                  htmlFor="qa-label"
+                >
+                  Account Label (optional)
+                </label>
+                <input
+                  id="qa-label"
+                  type="text"
+                  maxLength={MAX_ACCOUNT_LABEL_LENGTH}
+                  autoComplete="off"
+                  value={quickAddForm.label}
+                  onChange={(e) =>
+                    setQuickAddForm((prev) => ({ ...prev, label: e.target.value }))
+                  }
+                  placeholder="e.g. Alt, Second, Blitz (defaults to username)"
+                  className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <div>
+                <label
+                  className="mb-1 block text-xs font-medium text-slate-300"
+                  htmlFor="qa-username"
+                >
                   Email or Username *
                 </label>
                 <input
-                  id="pw-user"
+                  id="qa-username"
                   type="text"
                   required
+                  autoFocus
                   maxLength={200}
                   autoComplete="off"
                   data-1p-ignore="true"
                   data-lpignore="true"
-                  value={form.username}
-                  onChange={(e) => setForm((prev) => ({ ...prev, username: e.target.value }))}
-                  placeholder="you@gmail.com"
+                  value={quickAddForm.username}
+                  onChange={(e) =>
+                    setQuickAddForm((prev) => ({ ...prev, username: e.target.value }))
+                  }
+                  placeholder="Enter second username or email"
                   className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
                 />
               </div>
 
               <div>
                 <div className="mb-1 flex items-center justify-between">
-                  <label className="text-xs font-medium text-slate-300" htmlFor="pw-secret">
+                  <label
+                    className="text-xs font-medium text-slate-300"
+                    htmlFor="qa-password"
+                  >
                     Password *
                   </label>
                   <button
                     type="button"
                     onClick={() => {
-                      setShowGenerator((v) => !v);
-                      if (!showGenerator && !form.password) handleGeneratePassword();
+                      const nextOpen = !quickAddShowGen;
+                      setQuickAddShowGen(nextOpen);
+                      if (nextOpen && !quickAddForm.password) {
+                        generatePasswordForQuickAdd();
+                      }
                     }}
                     className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-400 hover:text-indigo-300"
                   >
                     <Sparkles className="h-3 w-3" />
-                    {showGenerator ? 'Hide Generator' : 'Generate Strong Password'}
+                    {quickAddShowGen ? 'Hide Generator' : 'Generate Strong Password'}
                   </button>
                 </div>
 
                 <div className="relative">
                   <input
-                    id="pw-secret"
-                    type={showFormPw ? 'text' : 'password'}
+                    id="qa-password"
+                    type={quickAddShowPw ? 'text' : 'password'}
                     required
                     maxLength={512}
                     autoComplete="off"
                     data-1p-ignore="true"
                     data-lpignore="true"
-                    value={form.password}
-                    onChange={(e) => setForm((prev) => ({ ...prev, password: e.target.value }))}
+                    value={quickAddForm.password}
+                    onChange={(e) =>
+                      setQuickAddForm((prev) => ({ ...prev, password: e.target.value }))
+                    }
                     placeholder="Enter or generate password"
                     className="w-full rounded-xl border border-slate-800 bg-slate-900 py-2 pl-3 pr-10 font-mono text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
                   />
                   <button
                     type="button"
-                    onClick={() => setShowFormPw((v) => !v)}
-                    aria-label={showFormPw ? 'Hide password' : 'Show password'}
+                    onClick={() => setQuickAddShowPw((v) => !v)}
+                    aria-label={quickAddShowPw ? 'Hide password' : 'Show password'}
                     className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
                   >
-                    {showFormPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    {quickAddShowPw ? (
+                      <EyeOff className="h-4 w-4" />
+                    ) : (
+                      <Eye className="h-4 w-4" />
+                    )}
                   </button>
                 </div>
 
-                {form.password ? (
+                {quickAddForm.password ? (
                   <div className="mt-2 flex items-center gap-2">
                     <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-800">
                       <div
-                        className={`h-full rounded-full ${strengthBarColor(formStrength.score)}`}
-                        style={{ width: `${Math.max(15, (formStrength.score / 4) * 100)}%` }}
+                        className={`h-full rounded-full ${strengthBarColor(quickAddStrength.score)}`}
+                        style={{
+                          width: `${Math.max(15, (quickAddStrength.score / 4) * 100)}%`,
+                        }}
                       />
                     </div>
-                    <span className="text-[10px] text-slate-400">{formStrength.label}</span>
+                    <span className="text-[10px] text-slate-400">{quickAddStrength.label}</span>
                   </div>
                 ) : null}
 
-                {showGenerator ? (
+                {quickAddShowGen ? (
                   <div className="mt-3 space-y-3 rounded-xl border border-indigo-500/25 bg-indigo-500/[0.06] p-3">
                     <div className="flex items-center justify-between text-[11px]">
                       <span className="text-slate-300">Length: {genLength} chars</span>
                       <button
                         type="button"
-                        onClick={handleGeneratePassword}
+                        onClick={generatePasswordForQuickAdd}
                         className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-500"
                       >
                         <RefreshCw className="h-3 w-3" />
@@ -2689,16 +3647,22 @@ export function PasswordVault({ user }: { user: User }) {
               </div>
 
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-300" htmlFor="pw-notes">
-                  Notes (optional, also encrypted)
+                <label
+                  className="mb-1 block text-xs font-medium text-slate-300"
+                  htmlFor="qa-note"
+                >
+                  Account Note (optional)
                 </label>
-                <textarea
-                  id="pw-notes"
-                  rows={2}
-                  maxLength={2000}
-                  value={form.notes}
-                  onChange={(e) => setForm((prev) => ({ ...prev, notes: e.target.value }))}
-                  placeholder="Security hints, recovery notes…"
+                <input
+                  id="qa-note"
+                  type="text"
+                  maxLength={MAX_ACCOUNT_NOTES_LENGTH}
+                  autoComplete="off"
+                  value={quickAddForm.notes}
+                  onChange={(e) =>
+                    setQuickAddForm((prev) => ({ ...prev, notes: e.target.value }))
+                  }
+                  placeholder="Optional note for this account…"
                   className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
                 />
               </div>
@@ -2706,7 +3670,7 @@ export function PasswordVault({ user }: { user: User }) {
               <div className="flex items-center justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={closeModal}
+                  onClick={closeQuickAddModal}
                   className="rounded-xl border border-slate-800 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-slate-900"
                 >
                   Cancel
@@ -2714,9 +3678,10 @@ export function PasswordVault({ user }: { user: User }) {
                 <button
                   type="submit"
                   disabled={savingEntry}
-                  className="rounded-xl bg-indigo-600 px-5 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-5 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
                 >
-                  {savingEntry ? 'Encrypting & Saving…' : editingId ? 'Save Changes' : 'Encrypt & Save'}
+                  <UserPlus className="h-3.5 w-3.5" />
+                  {savingEntry ? 'Encrypting & Adding…' : `Add to ${quickAddTarget.title}`}
                 </button>
               </div>
             </form>

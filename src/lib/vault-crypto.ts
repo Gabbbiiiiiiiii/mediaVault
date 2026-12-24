@@ -20,6 +20,11 @@ export const MIN_KDF_ITERATIONS = 310_000;
 export const MAX_KDF_ITERATIONS = 2_000_000;
 export const MIN_MASTER_PASSPHRASE_LENGTH = 10;
 export const MIN_RECOVERY_ANSWER_LENGTH = 2;
+export const MAX_ACCOUNTS_PER_ENTRY = 10;
+export const MAX_ACCOUNT_LABEL_LENGTH = 40;
+export const MAX_ACCOUNT_NOTES_LENGTH = 300;
+// Leaves room for AES-GCM 16-byte tag so base64 ciphertext stays safely below the 16,384-char server cap
+export const MAX_ENTRY_PLAINTEXT_BYTES = 11_500;
 
 const VERIFIER_SENTINEL_V1 = 'MEDIAVAULT_PASSWORD_VAULT_V1_OK';
 const VERIFIER_SENTINEL_V2 = 'MEDIAVAULT_PASSWORD_VAULT_V2_OK';
@@ -30,6 +35,14 @@ const CANONICAL_BASE64_PATTERN =
 
 export type PasswordCategory = 'social' | 'email' | 'finance' | 'work' | 'other';
 
+export interface VaultAccountCredential {
+  id: string;
+  label: string;
+  username: string;
+  password: string;
+  notes: string;
+}
+
 export interface PasswordEntryPayload {
   title: string;
   website: string;
@@ -37,6 +50,7 @@ export interface PasswordEntryPayload {
   password: string;
   notes: string;
   category: PasswordCategory;
+  accounts?: VaultAccountCredential[];
 }
 
 export interface SerializedVaultConfig {
@@ -940,9 +954,73 @@ export async function initializeVaultCrypto(
   }
 }
 
+const ALLOWED_CATEGORIES = new Set<PasswordCategory>([
+  'social',
+  'email',
+  'finance',
+  'work',
+  'other',
+]);
+
+export function createVaultAccountId(): string {
+  return generateUuid();
+}
+
+function sanitizeAccountId(rawId: unknown, seen: Set<string>, fallbackFactory: () => string): string {
+  if (typeof rawId === 'string') {
+    const trimmed = rawId.trim().slice(0, 64);
+    if (trimmed.length > 0 && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      return trimmed;
+    }
+  }
+  let candidate = fallbackFactory();
+  while (seen.has(candidate)) {
+    candidate = generateUuid();
+  }
+  seen.add(candidate);
+  return candidate;
+}
+
+export function getEntryAccounts(
+  payload: Pick<PasswordEntryPayload, 'username' | 'password' | 'accounts'>
+): VaultAccountCredential[] {
+  if (Array.isArray(payload.accounts) && payload.accounts.length > 0) {
+    const seen = new Set<string>();
+    const normalized: VaultAccountCredential[] = [];
+    for (let i = 0; i < Math.min(payload.accounts.length, MAX_ACCOUNTS_PER_ENTRY); i += 1) {
+      const acc = payload.accounts[i];
+      if (!acc || typeof acc !== 'object') continue;
+      const id = sanitizeAccountId(acc.id, seen, () => `acct-${i + 1}`);
+      normalized.push({
+        id,
+        label: typeof acc.label === 'string' ? acc.label.trim().slice(0, MAX_ACCOUNT_LABEL_LENGTH) : '',
+        username: typeof acc.username === 'string' ? acc.username.trim().slice(0, 200) : '',
+        password: typeof acc.password === 'string' ? acc.password.slice(0, 512) : '',
+        notes: typeof acc.notes === 'string' ? acc.notes.trim().slice(0, MAX_ACCOUNT_NOTES_LENGTH) : '',
+      });
+    }
+    if (normalized.length > 0) {
+      return normalized;
+    }
+  }
+
+  return [
+    {
+      id: 'primary',
+      label: '',
+      username: typeof payload.username === 'string' ? payload.username.trim().slice(0, 200) : '',
+      password: typeof payload.password === 'string' ? payload.password.slice(0, 512) : '',
+      notes: '',
+    },
+  ];
+}
+
 /**
  * Encrypts a password entry payload client-side with a fresh random 96-bit AES-GCM IV
  * and AAD bound to (userId, vaultId, entryId, version).
+ * Supports 1..MAX_ACCOUNTS_PER_ENTRY accounts inside a single service card while keeping
+ * top-level `username`/`password` synced to `accounts[0]` for full backward compatibility.
  */
 export async function encryptPasswordEntry(
   key: CryptoKey,
@@ -954,18 +1032,60 @@ export async function encryptPasswordEntry(
   assertValidUuid(entryId, 'entryId');
   const version = ctx.version ?? VAULT_CRYPTO_VERSION_V2;
 
-  const iv = randomBytes(12);
+  if (Array.isArray(payload.accounts) && payload.accounts.length > MAX_ACCOUNTS_PER_ENTRY) {
+    throw new Error(`A single service card can hold at most ${MAX_ACCOUNTS_PER_ENTRY} accounts.`);
+  }
+
+  const seenIds = new Set<string>();
+  const rawAccounts =
+    Array.isArray(payload.accounts) && payload.accounts.length > 0
+      ? payload.accounts
+      : [
+          {
+            id: 'primary',
+            label: '',
+            username: payload.username,
+            password: payload.password,
+            notes: '',
+          },
+        ];
+
+  const sanitizedAccounts: VaultAccountCredential[] = [];
+  for (const acc of rawAccounts) {
+    if (!acc || typeof acc !== 'object') continue;
+    sanitizedAccounts.push({
+      id: sanitizeAccountId(acc.id, seenIds, () => generateUuid()),
+      label: typeof acc.label === 'string' ? acc.label.trim().slice(0, MAX_ACCOUNT_LABEL_LENGTH) : '',
+      username: typeof acc.username === 'string' ? acc.username.trim().slice(0, 200) : '',
+      password: typeof acc.password === 'string' ? acc.password.slice(0, 512) : '',
+      notes: typeof acc.notes === 'string' ? acc.notes.trim().slice(0, MAX_ACCOUNT_NOTES_LENGTH) : '',
+    });
+  }
+
+  if (sanitizedAccounts.length === 0) {
+    throw new Error('At least one account is required for a service card.');
+  }
+
+  const primary = sanitizedAccounts[0]!;
   const sanitizedPayload: PasswordEntryPayload = {
     title: payload.title.trim().slice(0, 120),
     website: payload.website.trim().slice(0, 300),
-    username: payload.username.trim().slice(0, 200),
-    password: payload.password.slice(0, 512),
+    username: primary.username,
+    password: primary.password,
     notes: payload.notes.trim().slice(0, 2000),
-    category: payload.category,
+    category: ALLOWED_CATEGORIES.has(payload.category) ? payload.category : 'other',
+    accounts: sanitizedAccounts,
   };
 
+  const iv = randomBytes(12);
   const plaintext = utf8Bytes(JSON.stringify(sanitizedPayload));
   try {
+    if (plaintext.byteLength > MAX_ENTRY_PLAINTEXT_BYTES) {
+      throw new Error(
+        'This service card exceeds the encrypted size limit. Shorten notes or split accounts into another card.'
+      );
+    }
+
     const ciphertextBuf = await getCrypto().subtle.encrypt(
       {
         name: 'AES-GCM',
@@ -987,14 +1107,6 @@ export async function encryptPasswordEntry(
     plaintext.fill(0);
   }
 }
-
-const ALLOWED_CATEGORIES = new Set<PasswordCategory>([
-  'social',
-  'email',
-  'finance',
-  'work',
-  'other',
-]);
 
 export async function decryptPasswordEntry(
   key: CryptoKey,
@@ -1034,19 +1146,63 @@ export async function decryptPasswordEntry(
 
   const plainBytes = new Uint8Array(plainBuf);
   try {
-    const raw = JSON.parse(new TextDecoder().decode(plainBytes)) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(plainBytes));
+    const raw =
+      typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
     const category =
       typeof raw.category === 'string' && ALLOWED_CATEGORIES.has(raw.category as PasswordCategory)
         ? (raw.category as PasswordCategory)
         : 'other';
 
+    const legacyUsername = typeof raw.username === 'string' ? raw.username.trim().slice(0, 200) : '';
+    const legacyPassword = typeof raw.password === 'string' ? raw.password.slice(0, 512) : '';
+
+    const seenIds = new Set<string>();
+    const accounts: VaultAccountCredential[] = [];
+    if (Array.isArray(raw.accounts)) {
+      for (let i = 0; i < Math.min(raw.accounts.length, MAX_ACCOUNTS_PER_ENTRY); i += 1) {
+        const entry: unknown = raw.accounts[i];
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const rec = entry as Record<string, unknown>;
+        if (typeof rec.username !== 'string' && typeof rec.password !== 'string') continue;
+        accounts.push({
+          id: sanitizeAccountId(rec.id, seenIds, () => `acct-${i + 1}`),
+          label:
+            typeof rec.label === 'string'
+              ? rec.label.trim().slice(0, MAX_ACCOUNT_LABEL_LENGTH)
+              : '',
+          username: typeof rec.username === 'string' ? rec.username.trim().slice(0, 200) : '',
+          password: typeof rec.password === 'string' ? rec.password.slice(0, 512) : '',
+          notes:
+            typeof rec.notes === 'string'
+              ? rec.notes.trim().slice(0, MAX_ACCOUNT_NOTES_LENGTH)
+              : '',
+        });
+      }
+    }
+
+    if (accounts.length === 0) {
+      accounts.push({
+        id: 'primary',
+        label: '',
+        username: legacyUsername,
+        password: legacyPassword,
+        notes: '',
+      });
+    }
+
+  const rawTitle = typeof raw.title === 'string' ? raw.title.trim().slice(0, 120) : '';
+    const primary = accounts[0]!;
     return {
-      title: typeof raw.title === 'string' ? raw.title : 'Untitled Account',
-      website: typeof raw.website === 'string' ? raw.website : '',
-      username: typeof raw.username === 'string' ? raw.username : '',
-      password: typeof raw.password === 'string' ? raw.password : '',
-      notes: typeof raw.notes === 'string' ? raw.notes : '',
+      title: rawTitle || 'Untitled Account',
+      website: typeof raw.website === 'string' ? raw.website.trim().slice(0, 300) : '',
+      username: primary.username,
+      password: primary.password,
+      notes: typeof raw.notes === 'string' ? raw.notes.trim().slice(0, 2000) : '',
       category,
+      accounts,
     };
   } finally {
     plainBytes.fill(0);
