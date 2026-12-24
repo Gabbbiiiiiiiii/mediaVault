@@ -4,7 +4,6 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   AlertTriangle,
-  ArrowLeft,
   Ban,
   Calculator,
   CheckCircle2,
@@ -64,13 +63,7 @@ function formatDateShort(iso: string | null): string {
   return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
-export function AdminConsole({
-  user,
-  onBackToVault,
-}: {
-  user: User;
-  onBackToVault: () => void;
-}) {
+export function AdminConsole({ user }: { user: User }) {
   const [data, setData] = useState<AdminOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -250,14 +243,6 @@ export function AdminConsole({
           >
             <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
             Refresh
-          </button>
-          <button
-            type="button"
-            onClick={onBackToVault}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/35 bg-indigo-500/15 px-3 py-2 text-xs font-medium text-indigo-200 transition hover:bg-indigo-500/25"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            My Vault
           </button>
         </div>
       </div>
