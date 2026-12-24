@@ -2,6 +2,7 @@
 
 import dynamic from 'next/dynamic';
 import Image from 'next/image';
+import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import {
   GoogleAuthProvider,
@@ -27,6 +28,7 @@ import {
 import { verifyAdminSession } from '@/lib/api-client';
 import { BILLING_CONSTANTS } from '@/lib/billing';
 import { getFirebaseClientAuth, isFirebaseConfigured } from '@/lib/firebase-client';
+import { BrandLogo } from './BrandLogo';
 
 // Code-split AdminConsole so unauthorized visitors never download admin dashboard JS
 const AdminConsole = dynamic(
@@ -361,13 +363,15 @@ export function AdminPortalPage() {
 
         {/* Top Header */}
         <header className="relative z-10 mx-auto flex w-full max-w-7xl items-center justify-between px-6 py-5 sm:px-8">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-emerald-400/30 bg-emerald-500/15 text-emerald-300 shadow-[0_0_24px_rgba(16,185,129,0.28)] backdrop-blur-md">
-              <Shield className="h-4 w-4" />
-            </div>
+          <Link
+            href="/admin"
+            title="MediaVault Admin Home"
+            className="group flex items-center gap-3 rounded-xl p-1 -m-1 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/60"
+          >
+            <BrandLogo variant="admin" size="md" />
             <div>
               <div className="flex items-center gap-2">
-                <span className="text-base font-semibold tracking-tight text-white">
+                <span className="text-base font-semibold tracking-tight text-white transition group-hover:text-emerald-200">
                   MediaVault Admin
                 </span>
                 <span className="hidden rounded-full border border-emerald-400/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-300 sm:inline-flex sm:items-center sm:gap-1">
@@ -379,7 +383,7 @@ export function AdminPortalPage() {
                 Operations, User Quotas &amp; Developer Billing Portal
               </p>
             </div>
-          </div>
+          </Link>
 
           <div className="flex items-center gap-3">
             {configured ? (
@@ -815,20 +819,25 @@ export function AdminPortalPage() {
     <div className="min-h-screen bg-[#06080f] text-slate-100">
       <header className="sticky top-0 z-20 border-b border-slate-800/90 bg-slate-950/90 backdrop-blur-xl">
         <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 py-3.5 md:px-8">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-400/30 bg-emerald-500/15 text-emerald-300">
-              <Shield className="h-4 w-4" />
-            </div>
+          <button
+            type="button"
+            onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+            title="MediaVault Admin Dashboard"
+            className="group flex items-center gap-3 rounded-xl p-1 -m-1 text-left transition hover:bg-slate-900/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/60"
+          >
+            <BrandLogo variant="admin" size="sm" />
             <div>
               <div className="flex items-center gap-2">
-                <span className="text-sm font-semibold text-white">MediaVault Admin</span>
+                <span className="text-sm font-semibold text-white transition group-hover:text-emerald-200">
+                  MediaVault Admin
+                </span>
                 <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
                   /admin
                 </span>
               </div>
               <p className="truncate text-[11px] text-slate-400">{user.email ?? user.uid}</p>
             </div>
-          </div>
+          </button>
 
           <div className="flex items-center gap-2">
             <button

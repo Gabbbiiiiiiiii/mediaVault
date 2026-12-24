@@ -1,6 +1,7 @@
 'use client';
 
 import Image from 'next/image';
+import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { signInWithPopup } from 'firebase/auth';
 import {
@@ -17,6 +18,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
+import { BrandLogo } from './BrandLogo';
 import {
   getFirebaseClientAuth,
   googleProvider,
@@ -284,13 +286,17 @@ export function AuthGate({
 
       {/* Top Glass Header */}
       <header className="relative z-10 mx-auto flex w-full max-w-7xl items-center justify-between px-6 py-5 sm:px-8">
-        <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-indigo-400/30 bg-indigo-500/15 text-indigo-300 shadow-[0_0_24px_rgba(99,102,241,0.28)] backdrop-blur-md">
-            <Lock className="h-4 w-4" />
-          </div>
+        <Link
+          href="/"
+          title="MediaVault Home"
+          className="group flex items-center gap-3 rounded-xl p-1 -m-1 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60"
+        >
+          <BrandLogo variant="vault" size="md" />
           <div>
             <div className="flex items-center gap-2">
-              <span className="text-base font-semibold tracking-tight text-white">MediaVault</span>
+              <span className="text-base font-semibold tracking-tight text-white transition group-hover:text-indigo-200">
+                MediaVault
+              </span>
               <span className="hidden rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300 sm:inline-flex sm:items-center sm:gap-1">
                 <span className="vault-status-pulse h-1.5 w-1.5 rounded-full bg-emerald-400" />
                 Zero-Public R2
@@ -298,7 +304,7 @@ export function AuthGate({
             </div>
             <p className="text-[11px] text-slate-400">Private Cloud Media &amp; File Vault</p>
           </div>
-        </div>
+        </Link>
 
         <div className="flex items-center gap-3">
           <span className="hidden items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-slate-300 backdrop-blur-md md:inline-flex">

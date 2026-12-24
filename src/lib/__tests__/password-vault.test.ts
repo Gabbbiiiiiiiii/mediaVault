@@ -56,6 +56,7 @@ import {
   MIN_KDF_ITERATIONS,
   normalizeRecoveryAnswer,
   recoverAndRewrapVaultV2,
+  recoverWithTotpAndRewrapVaultV2,
   rewrapRecoveryEnvelopeV2,
   sanitizeExternalHttpUrl,
   unlockVaultCrypto,
@@ -162,6 +163,7 @@ function createPasswordHarness(maxEntries = 500, nowRef = { value: Date.now() })
         mode: input.mode,
         totpSecretEnc: input.totpSecretEnc,
         recoveryPepperEnc: input.recoveryPepperEnc,
+        totpWrapKeyEnc: input.totpWrapKeyEnc,
         expiresAt: input.expiresAt,
         createdAt: input.now,
       };
@@ -183,7 +185,13 @@ function createPasswordHarness(maxEntries = 500, nowRef = { value: Date.now() })
 
       let totpSecretEnc: string | null = null;
       let totpLastUsedStep: number | null = null;
+      let totpWrapKeyEnc: string | null = null;
+      let totpWrappedDek: string | null = null;
+      let totpWrappedDekIv: string | null = null;
       if (input.enableTotp) {
+        if (!pending.totpWrapKeyEnc || !input.totpWrappedDek || !input.totpWrappedDekIv) {
+          throw new PendingSetupExpiredError();
+        }
         const secretBytes = decryptServerSecret(pending.totpSecretEnc, {
           userId,
           vaultId: input.vaultId,
@@ -194,6 +202,9 @@ function createPasswordHarness(maxEntries = 500, nowRef = { value: Date.now() })
           if (!check.valid) throw new InvalidTotpSetupError();
           totpSecretEnc = pending.totpSecretEnc;
           totpLastUsedStep = check.matchedStep;
+          totpWrapKeyEnc = pending.totpWrapKeyEnc;
+          totpWrappedDek = input.totpWrappedDek;
+          totpWrappedDekIv = input.totpWrappedDekIv;
         } finally {
           secretBytes.fill(0);
         }
@@ -212,16 +223,19 @@ function createPasswordHarness(maxEntries = 500, nowRef = { value: Date.now() })
         masterWrappedDek: input.masterWrappedDek,
         masterWrappedDekIv: input.masterWrappedDekIv,
         dekCommitmentMac: input.dekCommitmentMac,
-        recoveryQuestion: input.recoveryQuestion,
-        recoverySalt: input.recoverySalt,
-        recoveryIterations: input.recoveryIterations,
-        recoveryProofMac: input.recoveryProofMac,
-        recoveryPepperEnc: pending.recoveryPepperEnc,
-        recoveryWrappedDek: input.recoveryWrappedDek,
-        recoveryWrappedDekIv: input.recoveryWrappedDekIv,
+        recoveryQuestion: input.enableQuestion ? (input.recoveryQuestion ?? null) : null,
+        recoverySalt: input.enableQuestion ? (input.recoverySalt ?? null) : null,
+        recoveryIterations: input.enableQuestion ? (input.recoveryIterations ?? null) : null,
+        recoveryProofMac: input.enableQuestion ? (input.recoveryProofMac ?? null) : null,
+        recoveryPepperEnc: input.enableQuestion ? pending.recoveryPepperEnc : null,
+        recoveryWrappedDek: input.enableQuestion ? (input.recoveryWrappedDek ?? null) : null,
+        recoveryWrappedDekIv: input.enableQuestion ? (input.recoveryWrappedDekIv ?? null) : null,
         totpEnabled: input.enableTotp,
         totpSecretEnc,
         totpLastUsedStep,
+        totpWrapKeyEnc,
+        totpWrappedDek,
+        totpWrappedDekIv,
         version: 2,
         createdAt: now,
         updatedAt: now,
@@ -233,55 +247,89 @@ function createPasswordHarness(maxEntries = 500, nowRef = { value: Date.now() })
     async executeRecoveryChallenge(userId, input) {
       const cfg = configs.get(userId);
       if (!cfg) throw new VaultNotConfiguredError();
+      if (cfg.version < 2) throw new VaultNotRecoverableError();
+
+      if (input.method === 'question') {
+        if (
+          !cfg.recoveryProofMac ||
+          !cfg.recoveryPepperEnc ||
+          !cfg.recoveryWrappedDek ||
+          !cfg.recoveryWrappedDekIv
+        ) {
+          throw new VaultNotRecoverableError();
+        }
+        const proofOk = verifyRecoveryProofMac(input.proofHash, cfg.recoveryProofMac, {
+          userId,
+          vaultId: cfg.vaultId,
+        });
+        if (!proofOk) {
+          throw new InvalidRecoveryVerificationError('question');
+        }
+
+        for (const [gid, g] of recoveryGrants.entries()) {
+          if (g.userId === userId) recoveryGrants.delete(gid);
+        }
+        const grantId = crypto.randomUUID();
+        recoveryGrants.set(grantId, {
+          grantId,
+          userId,
+          vaultId: cfg.vaultId,
+          expiresAt: input.grantExpiresAt,
+          usedAt: null,
+          createdAt: input.now,
+        });
+
+        const pepperBuf = decryptServerSecret(cfg.recoveryPepperEnc, {
+          userId,
+          vaultId: cfg.vaultId,
+          purpose: 'pepper',
+        });
+        let recoveryPepper: string;
+        try {
+          recoveryPepper = pepperBuf.toString('base64');
+        } finally {
+          pepperBuf.fill(0);
+        }
+
+        return {
+          method: 'question',
+          grantId,
+          vaultId: cfg.vaultId,
+          recoveryPepper,
+          recoveryWrappedDek: cfg.recoveryWrappedDek,
+          recoveryWrappedDekIv: cfg.recoveryWrappedDekIv,
+        };
+      }
+
       if (
-        cfg.version < 2 ||
-        !cfg.recoveryProofMac ||
-        !cfg.recoveryPepperEnc ||
-        !cfg.recoveryWrappedDek ||
-        !cfg.recoveryWrappedDekIv
+        !cfg.totpEnabled ||
+        !cfg.totpSecretEnc ||
+        !cfg.totpWrapKeyEnc ||
+        !cfg.totpWrappedDek ||
+        !cfg.totpWrappedDekIv
       ) {
         throw new VaultNotRecoverableError();
       }
-
-      let matchedTotpStep: number | null = null;
-      let totpOk = true;
-      if (cfg.totpEnabled) {
-        if (!cfg.totpSecretEnc || !input.totpCode) {
-          totpOk = false;
-        } else {
-          const secretBytes = decryptServerSecret(cfg.totpSecretEnc, {
-            userId,
-            vaultId: cfg.vaultId,
-            purpose: 'totp',
-          });
-          try {
-            const check = verifyTotpCode(
-              secretBytes,
-              input.totpCode,
-              cfg.totpLastUsedStep ?? null,
-              input.now.getTime()
-            );
-            if (!check.valid) totpOk = false;
-            else matchedTotpStep = check.matchedStep;
-          } finally {
-            secretBytes.fill(0);
-          }
-        }
-      }
-
-      const proofOk = verifyRecoveryProofMac(input.proofHash, cfg.recoveryProofMac, {
+      const secretBytes = decryptServerSecret(cfg.totpSecretEnc, {
         userId,
         vaultId: cfg.vaultId,
+        purpose: 'totp',
       });
-
-      if (!totpOk || !proofOk) {
-        throw new InvalidRecoveryVerificationError(Boolean(cfg.totpEnabled));
+      let matchedStep: number;
+      try {
+        const check = verifyTotpCode(
+          secretBytes,
+          input.totpCode,
+          cfg.totpLastUsedStep ?? null,
+          input.now.getTime()
+        );
+        if (!check.valid) throw new InvalidRecoveryVerificationError('totp');
+        matchedStep = check.matchedStep;
+      } finally {
+        secretBytes.fill(0);
       }
 
-      if (matchedTotpStep !== null) {
-        cfg.totpLastUsedStep = matchedTotpStep;
-      }
-
+      cfg.totpLastUsedStep = matchedStep;
       for (const [gid, g] of recoveryGrants.entries()) {
         if (g.userId === userId) recoveryGrants.delete(gid);
       }
@@ -295,24 +343,25 @@ function createPasswordHarness(maxEntries = 500, nowRef = { value: Date.now() })
         createdAt: input.now,
       });
 
-      const pepperBuf = decryptServerSecret(cfg.recoveryPepperEnc, {
+      const wrapKeyBuf = decryptServerSecret(cfg.totpWrapKeyEnc, {
         userId,
         vaultId: cfg.vaultId,
-        purpose: 'pepper',
+        purpose: 'totp-wrap',
       });
-      let recoveryPepper: string;
+      let totpWrapKey: string;
       try {
-        recoveryPepper = pepperBuf.toString('base64');
+        totpWrapKey = wrapKeyBuf.toString('base64');
       } finally {
-        pepperBuf.fill(0);
+        wrapKeyBuf.fill(0);
       }
 
       return {
+        method: 'totp',
         grantId,
         vaultId: cfg.vaultId,
-        recoveryPepper,
-        recoveryWrappedDek: cfg.recoveryWrappedDek,
-        recoveryWrappedDekIv: cfg.recoveryWrappedDekIv,
+        totpWrapKey,
+        totpWrappedDek: cfg.totpWrappedDek,
+        totpWrappedDekIv: cfg.totpWrappedDekIv,
       };
     },
 
@@ -371,28 +420,6 @@ function createPasswordHarness(maxEntries = 500, nowRef = { value: Date.now() })
         throw new InvalidVaultProofError();
       }
 
-      if (cfg.totpEnabled) {
-        if (!cfg.totpSecretEnc || !input.currentTotpCode) {
-          throw new InvalidVaultProofError('Current TOTP code required');
-        }
-        const existingSecret = decryptServerSecret(cfg.totpSecretEnc, {
-          userId,
-          vaultId: input.vaultId,
-          purpose: 'totp',
-        });
-        try {
-          const check = verifyTotpCode(
-            existingSecret,
-            input.currentTotpCode,
-            cfg.totpLastUsedStep ?? null,
-            input.now.getTime()
-          );
-          if (!check.valid) throw new InvalidVaultProofError('Current TOTP invalid');
-        } finally {
-          existingSecret.fill(0);
-        }
-      }
-
       const pending = pendingSetups.get(userId);
       if (
         !pending ||
@@ -406,7 +433,13 @@ function createPasswordHarness(maxEntries = 500, nowRef = { value: Date.now() })
 
       let totpSecretEnc: string | null = null;
       let totpLastUsedStep: number | null = null;
+      let totpWrapKeyEnc: string | null = null;
+      let totpWrappedDek: string | null = null;
+      let totpWrappedDekIv: string | null = null;
       if (input.enableTotp) {
+        if (!pending.totpWrapKeyEnc || !input.totpWrappedDek || !input.totpWrappedDekIv) {
+          throw new PendingSetupExpiredError();
+        }
         const secretBytes = decryptServerSecret(pending.totpSecretEnc, {
           userId,
           vaultId: input.vaultId,
@@ -417,6 +450,9 @@ function createPasswordHarness(maxEntries = 500, nowRef = { value: Date.now() })
           if (!check.valid) throw new InvalidTotpSetupError();
           totpSecretEnc = pending.totpSecretEnc;
           totpLastUsedStep = check.matchedStep;
+          totpWrapKeyEnc = pending.totpWrapKeyEnc;
+          totpWrappedDek = input.totpWrappedDek;
+          totpWrappedDekIv = input.totpWrappedDekIv;
         } finally {
           secretBytes.fill(0);
         }
@@ -425,16 +461,19 @@ function createPasswordHarness(maxEntries = 500, nowRef = { value: Date.now() })
       pendingSetups.delete(userId);
       const updated: PasswordVaultConfig = {
         ...cfg,
-        recoveryQuestion: input.recoveryQuestion,
-        recoverySalt: input.recoverySalt,
-        recoveryIterations: input.recoveryIterations,
-        recoveryProofMac: input.recoveryProofMac,
-        recoveryPepperEnc: pending.recoveryPepperEnc,
-        recoveryWrappedDek: input.recoveryWrappedDek,
-        recoveryWrappedDekIv: input.recoveryWrappedDekIv,
+        recoveryQuestion: input.enableQuestion ? (input.recoveryQuestion ?? null) : null,
+        recoverySalt: input.enableQuestion ? (input.recoverySalt ?? null) : null,
+        recoveryIterations: input.enableQuestion ? (input.recoveryIterations ?? null) : null,
+        recoveryProofMac: input.enableQuestion ? (input.recoveryProofMac ?? null) : null,
+        recoveryPepperEnc: input.enableQuestion ? pending.recoveryPepperEnc : null,
+        recoveryWrappedDek: input.enableQuestion ? (input.recoveryWrappedDek ?? null) : null,
+        recoveryWrappedDekIv: input.enableQuestion ? (input.recoveryWrappedDekIv ?? null) : null,
         totpEnabled: input.enableTotp,
         totpSecretEnc,
         totpLastUsedStep,
+        totpWrapKeyEnc,
+        totpWrappedDek,
+        totpWrappedDekIv,
         updatedAt: input.now,
       };
       configs.set(userId, updated);
@@ -459,7 +498,13 @@ function createPasswordHarness(maxEntries = 500, nowRef = { value: Date.now() })
 
       let totpSecretEnc: string | null = null;
       let totpLastUsedStep: number | null = null;
+      let totpWrapKeyEnc: string | null = null;
+      let totpWrappedDek: string | null = null;
+      let totpWrappedDekIv: string | null = null;
       if (input.enableTotp) {
+        if (!pending.totpWrapKeyEnc || !input.totpWrappedDek || !input.totpWrappedDekIv) {
+          throw new PendingSetupExpiredError();
+        }
         const secretBytes = decryptServerSecret(pending.totpSecretEnc, {
           userId,
           vaultId: input.vaultId,
@@ -470,6 +515,9 @@ function createPasswordHarness(maxEntries = 500, nowRef = { value: Date.now() })
           if (!check.valid) throw new InvalidTotpSetupError();
           totpSecretEnc = pending.totpSecretEnc;
           totpLastUsedStep = check.matchedStep;
+          totpWrapKeyEnc = pending.totpWrapKeyEnc;
+          totpWrappedDek = input.totpWrappedDek;
+          totpWrappedDekIv = input.totpWrappedDekIv;
         } finally {
           secretBytes.fill(0);
         }
@@ -510,16 +558,19 @@ function createPasswordHarness(maxEntries = 500, nowRef = { value: Date.now() })
         masterWrappedDek: input.masterWrappedDek,
         masterWrappedDekIv: input.masterWrappedDekIv,
         dekCommitmentMac: input.dekCommitmentMac,
-        recoveryQuestion: input.recoveryQuestion,
-        recoverySalt: input.recoverySalt,
-        recoveryIterations: input.recoveryIterations,
-        recoveryProofMac: input.recoveryProofMac,
-        recoveryPepperEnc: pending.recoveryPepperEnc,
-        recoveryWrappedDek: input.recoveryWrappedDek,
-        recoveryWrappedDekIv: input.recoveryWrappedDekIv,
+        recoveryQuestion: input.enableQuestion ? (input.recoveryQuestion ?? null) : null,
+        recoverySalt: input.enableQuestion ? (input.recoverySalt ?? null) : null,
+        recoveryIterations: input.enableQuestion ? (input.recoveryIterations ?? null) : null,
+        recoveryProofMac: input.enableQuestion ? (input.recoveryProofMac ?? null) : null,
+        recoveryPepperEnc: input.enableQuestion ? pending.recoveryPepperEnc : null,
+        recoveryWrappedDek: input.enableQuestion ? (input.recoveryWrappedDek ?? null) : null,
+        recoveryWrappedDekIv: input.enableQuestion ? (input.recoveryWrappedDekIv ?? null) : null,
         totpEnabled: input.enableTotp,
         totpSecretEnc,
         totpLastUsedStep,
+        totpWrapKeyEnc,
+        totpWrappedDek,
+        totpWrappedDekIv,
         version: 2,
         updatedAt: now,
       };
@@ -660,21 +711,26 @@ describe('Zero-Knowledge Password Vault Crypto, Non-Destructive Recovery & API S
       enrollmentId: string;
       vaultId: string;
       recoveryPepper: string;
+      totpWrapKey: string;
       totpSecretBase32: string;
       otpauthUri: string;
     };
     expect(initData.otpauthUri).toContain('otpauth://totp/MediaVault:');
+    expect(initData.totpWrapKey).toBeTruthy();
 
     const secretBytes = decodeBase32(initData.totpSecretBase32);
     const setupStep = Math.floor(nowRef.value / 1000 / 30);
     const setupTotpCode = computeTotpCodeForStep(secretBytes, setupStep);
 
-    // Save accented answer in NFC form ("  María  Cruz ")
+    // Save accented answer in NFC form ("  María  Cruz ") AND enable standalone Microsoft Authenticator option
     const { key: originalDek, setup } = await initializeVaultV2({
       passphrase: 'Original-Master-Pass-2026!',
+      enableQuestion: true,
       recoveryQuestion: 'Who is your favorite person?',
       recoveryAnswer: '  Mar\u00eda  Cruz ',
       recoveryPepper: initData.recoveryPepper,
+      enableTotp: true,
+      totpWrapKey: initData.totpWrapKey,
       userId: 'user_alice',
       vaultId: initData.vaultId,
       iterations: MIN_KDF_ITERATIONS,
@@ -782,12 +838,16 @@ describe('Zero-Knowledge Password Vault Crypto, Non-Destructive Recovery & API S
     );
     const meta = (await metaRes.json()) as {
       recoverable: boolean;
+      questionRecoveryAvailable: boolean;
+      totpRecoveryAvailable: boolean;
       recoveryQuestion: string;
       recoverySalt: string;
       recoveryIterations: number;
       totpEnabled: boolean;
     };
     expect(meta.recoverable).toBe(true);
+    expect(meta.questionRecoveryAvailable).toBe(true);
+    expect(meta.totpRecoveryAvailable).toBe(true);
     expect(meta.totpEnabled).toBe(true);
 
     // Derive using macOS-style NFD decomposed Unicode ("MARI\u0301A   cruz") -> MUST match NFC!
@@ -803,26 +863,23 @@ describe('Zero-Knowledge Password Vault Crypto, Non-Destructive Recovery & API S
       new NextRequest('http://localhost:3000/api/passwords/recovery/challenge', {
         method: 'POST',
         headers: { Authorization: `Bearer ${TOKEN_A_STALE}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ proofHash: validProofHash, totpCode: setupTotpCode }),
+        body: JSON.stringify({ method: 'question', proofHash: validProofHash }),
       }),
       deps
     );
     expect(staleRes.status).toBe(403);
 
-    // Consume 4 failed attempts (1 TOTP replay + 3 wrong answers), then succeed on 5th attempt!
+    // Consume 4 failed attempts (1 TOTP replay + 3 wrong question answers), then succeed on 5th via QUESTION ONLY (no TOTP required!)
     const replayTotp = await handleRecoveryChallenge(
       new NextRequest('http://localhost:3000/api/passwords/recovery/challenge', {
         method: 'POST',
         headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ proofHash: validProofHash, totpCode: setupTotpCode }),
+        body: JSON.stringify({ method: 'totp', totpCode: setupTotpCode }),
       }),
       deps
     );
     expect(replayTotp.status).toBe(403);
 
-    nowRef.value += 30_000;
-    const nextStep = Math.floor(nowRef.value / 1000 / 30);
-    const freshTotpCode = computeTotpCodeForStep(secretBytes, nextStep);
     const wrongMat = await deriveRecoveryMaterial('John Doe', recSaltBytes, meta.recoveryIterations);
 
     for (let i = 0; i < 3; i += 1) {
@@ -830,37 +887,39 @@ describe('Zero-Knowledge Password Vault Crypto, Non-Destructive Recovery & API S
         new NextRequest('http://localhost:3000/api/passwords/recovery/challenge', {
           method: 'POST',
           headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ proofHash: wrongMat.proofHash, totpCode: freshTotpCode }),
+          body: JSON.stringify({ method: 'question', proofHash: wrongMat.proofHash }),
         }),
         deps
       );
       expect(r.status).toBe(403);
     }
 
-    // Attempt #5/5 succeeds on /challenge!
+    // Attempt #5/5 succeeds on /challenge with Recovery Question ONLY (no authenticator code sent)!
     const challengeRes = await handleRecoveryChallenge(
       new NextRequest('http://localhost:3000/api/passwords/recovery/challenge', {
         method: 'POST',
         headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ proofHash: validProofHash, totpCode: freshTotpCode }),
+        body: JSON.stringify({ method: 'question', proofHash: validProofHash }),
       }),
       deps
     );
     expect(challengeRes.status).toBe(200);
     const challengeData = (await challengeRes.json()) as {
+      method: 'question';
       grantId: string;
       vaultId: string;
       recoveryPepper: string;
       recoveryWrappedDek: string;
       recoveryWrappedDekIv: string;
     };
+    expect(challengeData.method).toBe('question');
 
     // Attempt #6/5 hits 429 RATE_LIMITED on /challenge...
     const sixthChallenge = await handleRecoveryChallenge(
       new NextRequest('http://localhost:3000/api/passwords/recovery/challenge', {
         method: 'POST',
         headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ proofHash: wrongMat.proofHash, totpCode: '123456' }),
+        body: JSON.stringify({ method: 'totp', totpCode: '123456' }),
       }),
       deps
     );
@@ -972,9 +1031,82 @@ describe('Zero-Knowledge Password Vault Crypto, Non-Destructive Recovery & API S
       'Facebook:FbSuperSecret!2026',
       'Google:GoogleSecret#9999',
     ]);
+
+    // NOW reset a SECOND time using Microsoft Authenticator ONLY (NO recovery question answer!)
+    resetDevRateLimits();
+    nowRef.value += 30_000;
+    const totpOnlyStep = Math.floor(nowRef.value / 1000 / 30);
+    const totpOnlyCode = computeTotpCodeForStep(secretBytes, totpOnlyStep);
+
+    const totpChalRes = await handleRecoveryChallenge(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/challenge', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ method: 'totp', totpCode: totpOnlyCode }),
+      }),
+      deps
+    );
+    expect(totpChalRes.status).toBe(200);
+    const totpChalData = (await totpChalRes.json()) as {
+      method: 'totp';
+      grantId: string;
+      vaultId: string;
+      totpWrapKey: string;
+      totpWrappedDek: string;
+      totpWrappedDekIv: string;
+    };
+    expect(totpChalData.method).toBe('totp');
+
+    const { masterEnvelope: totpMasterEnvelope } = await recoverWithTotpAndRewrapVaultV2({
+      totpWrapKey: totpChalData.totpWrapKey,
+      totpWrappedDek: totpChalData.totpWrappedDek,
+      totpWrappedDekIv: totpChalData.totpWrappedDekIv,
+      newPassphrase: 'TotpOnly-Reset-Pass-2028!',
+      userId: 'user_alice',
+      vaultId: totpChalData.vaultId,
+      iterations: MIN_KDF_ITERATIONS,
+    });
+    const totpCompleteRes = await handleRecoveryComplete(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/complete', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          grantId: totpChalData.grantId,
+          vaultId: totpChalData.vaultId,
+          ...totpMasterEnvelope,
+        }),
+      }),
+      deps
+    );
+    expect(totpCompleteRes.status).toBe(200);
+
+    const listAfterTotpRes = await handleListPasswords(
+      new NextRequest('http://localhost:3000/api/passwords', {
+        headers: { Authorization: `Bearer ${TOKEN_A}` },
+      }),
+      deps
+    );
+    const listAfterTotp = (await listAfterTotpRes.json()) as {
+      config: Parameters<typeof unlockVaultCrypto>[2];
+      entries: Array<{ id: string; vaultId: string; iv: string; ciphertext: string; version: number }>;
+    };
+    const totpUnlockedDek = await unlockVaultCrypto(
+      'TotpOnly-Reset-Pass-2028!',
+      'user_alice',
+      listAfterTotp.config
+    );
+    const decryptedAfterTotp = await Promise.all(
+      listAfterTotp.entries.map((e) =>
+        decryptPasswordEntry(totpUnlockedDek, { userId: 'user_alice', vaultId: initData.vaultId }, e)
+      )
+    );
+    expect(decryptedAfterTotp.map((d) => `${d.title}:${d.password}`).sort()).toEqual([
+      'Facebook:FbSuperSecret!2026',
+      'Google:GoogleSecret#9999',
+    ]);
   });
 
-  it('enforces DEK ownership proof + existing TOTP on /recovery/settings and preserves sort order on v1 -> v2 upgrade', async () => {
+  it('enforces DEK ownership proof on /recovery/settings, supports toggling independent options, and preserves sort order on v1 -> v2 upgrade', async () => {
     const nowRef = { value: 1_798_200_000_000 };
     const { deps, configs, entries } = createPasswordHarness(500, nowRef);
 
@@ -1027,14 +1159,18 @@ describe('Zero-Knowledge Password Vault Crypto, Non-Destructive Recovery & API S
       enrollmentId: string;
       vaultId: string;
       recoveryPepper: string;
+      totpWrapKey: string;
       totpSecretBase32: string;
     };
     const recUpdate = await rewrapRecoveryEnvelopeV2({
       currentPassphrase: 'OptionA-Passphrase-99!',
       config: setupJson.config,
+      enableQuestion: true,
       newRecoveryQuestion: 'Who is your favorite person?',
       newRecoveryAnswer: 'Best Friend Alex',
       newRecoveryPepper: updInit.recoveryPepper,
+      enableTotp: true,
+      newTotpWrapKey: updInit.totpWrapKey,
       userId: 'user_alice',
       iterations: MIN_KDF_ITERATIONS,
     });
@@ -1060,7 +1196,7 @@ describe('Zero-Knowledge Password Vault Crypto, Non-Destructive Recovery & API S
     );
     expect(sabotageRes.status).toBe(403);
 
-    // Genuine owner links Microsoft Authenticator cleanly (200)
+    // Genuine owner links Microsoft Authenticator as an independent option cleanly (200)
     const linkRes = await handleUpdateRecoverySettings(
       new NextRequest('http://localhost:3000/api/passwords/recovery/settings', {
         method: 'POST',
@@ -1077,11 +1213,16 @@ describe('Zero-Knowledge Password Vault Crypto, Non-Destructive Recovery & API S
     );
     expect(linkRes.status).toBe(200);
     const linkedConfig = ((await linkRes.json()) as {
-      config: Parameters<typeof rewrapRecoveryEnvelopeV2>[0]['config'];
+      config: Parameters<typeof rewrapRecoveryEnvelopeV2>[0]['config'] & {
+        questionRecoveryAvailable: boolean;
+        totpRecoveryAvailable: boolean;
+      };
     }).config;
     expect(linkedConfig.totpEnabled).toBe(true);
+    expect(linkedConfig.questionRecoveryAvailable).toBe(true);
+    expect(linkedConfig.totpRecoveryAvailable).toBe(true);
 
-    // Attempting to disable TOTP without providing currentTotpCode is rejected (403)!
+    // Attempting to disable BOTH options at once is rejected (422)
     const updInit2Res = await handleInitPasswordSetup(
       new NextRequest('http://localhost:3000/api/passwords/setup/init', {
         method: 'POST',
@@ -1094,17 +1235,37 @@ describe('Zero-Knowledge Password Vault Crypto, Non-Destructive Recovery & API S
       enrollmentId: string;
       vaultId: string;
       recoveryPepper: string;
+      totpWrapKey: string;
     };
+    const disableBothRes = await handleUpdateRecoverySettings(
+      new NextRequest('http://localhost:3000/api/passwords/recovery/settings', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enrollmentId: updInit2.enrollmentId,
+          vaultId: updInit2.vaultId,
+          dekProof: recUpdate.dekProof,
+          enableQuestion: false,
+          enableTotp: false,
+        }),
+      }),
+      deps
+    );
+    expect(disableBothRes.status).toBe(422);
+
+    // Owner with Master Passphrase (valid dekProof) can switch cleanly back to Question-only (e.g. lost phone)
     const recUpdate2 = await rewrapRecoveryEnvelopeV2({
       currentPassphrase: 'OptionA-Passphrase-99!',
       config: linkedConfig,
+      enableQuestion: true,
       newRecoveryQuestion: 'Who is your favorite person?',
       newRecoveryAnswer: 'Best Friend Alex',
       newRecoveryPepper: updInit2.recoveryPepper,
+      enableTotp: false,
       userId: 'user_alice',
       iterations: MIN_KDF_ITERATIONS,
     });
-    const disableNoTotp = await handleUpdateRecoverySettings(
+    const switchQuestionOnly = await handleUpdateRecoverySettings(
       new NextRequest('http://localhost:3000/api/passwords/recovery/settings', {
         method: 'POST',
         headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
@@ -1117,7 +1278,7 @@ describe('Zero-Knowledge Password Vault Crypto, Non-Destructive Recovery & API S
       }),
       deps
     );
-    expect(disableNoTotp.status).toBe(403);
+    expect(switchQuestionOnly.status).toBe(200);
 
     // Legacy v1 vault row (pre-existing in DB) cannot be created via /setup (strictly v2-only now)
     const { key: bobV1Key, config: bobV1Config } = await initializeVaultCrypto(
@@ -1157,6 +1318,9 @@ describe('Zero-Knowledge Password Vault Crypto, Non-Destructive Recovery & API S
       totpEnabled: false,
       totpSecretEnc: null,
       totpLastUsedStep: null,
+      totpWrapKeyEnc: null,
+      totpWrappedDek: null,
+      totpWrappedDekIv: null,
       version: 1,
       createdAt: originalUpdatedAt,
       updatedAt: originalUpdatedAt,
@@ -1648,7 +1812,7 @@ describe('Zero-Knowledge Password Vault Crypto, Non-Destructive Recovery & API S
       new NextRequest('http://localhost:3000/api/passwords/recovery/challenge', {
         method: 'POST',
         headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ proofHash: recMat.proofHash }),
+        body: JSON.stringify({ method: 'question', proofHash: recMat.proofHash }),
       }),
       deps
     );

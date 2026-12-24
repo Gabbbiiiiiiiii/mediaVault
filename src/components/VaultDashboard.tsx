@@ -12,13 +12,13 @@ import {
   HardDrive,
   Image as ImageIcon,
   KeyRound,
-  Lock,
   LogOut,
   Play,
   RotateCcw,
   Square,
   Trash2,
 } from 'lucide-react';
+import { BrandLogo } from './BrandLogo';
 import {
   clearMediaUrlCache,
   fetchQuotaSummary,
@@ -79,6 +79,7 @@ export function VaultDashboard({ user }: { user: User }) {
   const [previewItem, setPreviewItem] = useState<PublicMediaItem | null>(null);
 
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
   const viewCacheRef = useRef<Map<string, CachedMediaPage>>(new Map());
   const hoverTimerRef = useRef<number | null>(null);
 
@@ -302,6 +303,18 @@ export function VaultDashboard({ user }: { user: User }) {
     void signOut(getFirebaseClientAuth());
   }
 
+  function handleGoHome() {
+    setSection('media');
+    setPreviewItem(null);
+    setSelectedIds(new Set());
+    if (view !== 'active' || category !== 'all') {
+      applyCachedViewOrLoading(`${user.uid}:active:all:${sort}`);
+      setView('active');
+      setCategory('all');
+    }
+    mainRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
   function toggleSelect(id: string) {
     setSelectedIds((prev) => {
       const next = new Set(prev);
@@ -328,15 +341,21 @@ export function VaultDashboard({ user }: { user: User }) {
       {/* Sidebar */}
       <aside className="flex w-full shrink-0 flex-col justify-between border-b border-slate-800/80 bg-slate-950/90 p-5 md:w-64 md:border-b-0 md:border-r">
         <div>
-          <div className="mb-6 flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-600/20 text-indigo-400 ring-1 ring-indigo-500/40">
-              <Lock className="h-4 w-4" />
-            </div>
-            <div>
-              <h1 className="text-base font-semibold text-white">MediaVault</h1>
+          <button
+            type="button"
+            onClick={handleGoHome}
+            title="Go to MediaVault Home Dashboard"
+            aria-label="Go to MediaVault Home Dashboard"
+            className="group mb-6 flex w-full items-center gap-2.5 rounded-xl p-1 -m-1 text-left transition hover:bg-slate-900/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60"
+          >
+            <BrandLogo variant="vault" size="sm" />
+            <div className="min-w-0">
+              <h1 className="text-base font-semibold text-white transition group-hover:text-indigo-200">
+                MediaVault
+              </h1>
               <p className="truncate text-[11px] text-slate-500">{user.email ?? 'Private Vault'}</p>
             </div>
-          </div>
+          </button>
 
           <nav className="space-y-1">
             {(
@@ -431,7 +450,7 @@ export function VaultDashboard({ user }: { user: User }) {
       </aside>
 
       {/* Main Content */}
-      <main className="flex-1 overflow-y-auto p-5 md:p-8">
+      <main ref={mainRef} className="flex-1 overflow-y-auto p-5 md:p-8">
         {section === 'passwords' ? (
           <PasswordVault key={user.uid} user={user} />
         ) : (

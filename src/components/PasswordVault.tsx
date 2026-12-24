@@ -62,6 +62,7 @@ import {
   MIN_RECOVERY_ANSWER_LENGTH,
   normalizeRecoveryAnswer,
   recoverAndRewrapVaultV2,
+  recoverWithTotpAndRewrapVaultV2,
   rewrapRecoveryEnvelopeV2,
   sanitizeExternalHttpUrl,
   unlockVaultCrypto,
@@ -98,6 +99,7 @@ interface PendingServerEnrollment {
   enrollmentId: string;
   vaultId: string;
   recoveryPepper: string;
+  totpWrapKey: string;
   totpSecretBase32: string;
   otpauthUri: string;
   expiresAtMs: number;
@@ -243,6 +245,7 @@ export function PasswordVault({ user }: { user: User }) {
   const [passphrase, setPassphrase] = useState('');
   const [confirmPassphrase, setConfirmPassphrase] = useState('');
   const [showMaster, setShowMaster] = useState(false);
+  const [enableQuestion, setEnableQuestion] = useState(true);
   const [recoveryQuestion, setRecoveryQuestion] = useState(RECOVERY_QUESTION_PRESETS[0]!);
   const [recoveryAnswer, setRecoveryAnswer] = useState('');
   const [showRecoveryAnswer, setShowRecoveryAnswer] = useState(false);
@@ -259,6 +262,7 @@ export function PasswordVault({ user }: { user: User }) {
   const [lockedMode, setLockedMode] = useState<'unlock' | 'recover' | 'wipe'>('unlock');
   const [recoveryMeta, setRecoveryMeta] = useState<PublicRecoveryMeta | null>(null);
   const [loadingRecoveryMeta, setLoadingRecoveryMeta] = useState(false);
+  const [recoverMethod, setRecoverMethod] = useState<'question' | 'totp'>('question');
   const [recoverAnswer, setRecoverAnswer] = useState('');
   const [recoverTotpCode, setRecoverTotpCode] = useState('');
   const [recoverNewPassphrase, setRecoverNewPassphrase] = useState('');
@@ -273,7 +277,7 @@ export function PasswordVault({ user }: { user: User }) {
   // Unlocked Recovery Settings / v1 Upgrade Modal state
   const [settingsModalMode, setSettingsModalMode] = useState<'closed' | 'update_recovery' | 'upgrade'>('closed');
   const [settingsCurrentPass, setSettingsCurrentPass] = useState('');
-  const [settingsCurrentTotp, setSettingsCurrentTotp] = useState('');
+  const [settingsEnableQuestion, setSettingsEnableQuestion] = useState(true);
   const [settingsQuestion, setSettingsQuestion] = useState(RECOVERY_QUESTION_PRESETS[0]!);
   const [settingsAnswer, setSettingsAnswer] = useState('');
   const [settingsEnableTotp, setSettingsEnableTotp] = useState(true);
@@ -400,7 +404,6 @@ export function PasswordVault({ user }: { user: User }) {
     settingsModalOpenRef.current = false;
     setSettingsModalMode('closed');
     setSettingsCurrentPass('');
-    setSettingsCurrentTotp('');
     setSettingsAnswer('');
     setSettingsTotpCode('');
     setSettingsEnrollment(null);
@@ -695,6 +698,7 @@ export function PasswordVault({ user }: { user: User }) {
         enrollmentId: init.enrollmentId,
         vaultId: init.vaultId,
         recoveryPepper: init.recoveryPepper,
+        totpWrapKey: init.totpWrapKey,
         totpSecretBase32: init.totpSecretBase32,
         otpauthUri: init.otpauthUri,
         expiresAtMs: Date.now() + init.expiresInSeconds * 1000,
@@ -716,19 +720,28 @@ export function PasswordVault({ user }: { user: User }) {
     setError(null);
     setNotice(null);
 
-    const trimmedQuestion = recoveryQuestion.trim();
-    if (trimmedQuestion.length < 5 || trimmedQuestion.length > 160) {
-      setError('Please enter a recovery question between 5 and 160 characters.');
+    if (!enableQuestion && !enableTotp) {
+      setError(
+        'Enable at least one recovery option (Personal Recovery Question or Microsoft Authenticator).'
+      );
       return;
     }
-    if (normalizeRecoveryAnswer(recoveryAnswer).length < MIN_RECOVERY_ANSWER_LENGTH) {
-      setError(`Please enter a recovery answer (at least ${MIN_RECOVERY_ANSWER_LENGTH} characters).`);
-      return;
+
+    const trimmedQuestion = recoveryQuestion.trim();
+    if (enableQuestion) {
+      if (trimmedQuestion.length < 5 || trimmedQuestion.length > 160) {
+        setError('Please enter a recovery question between 5 and 160 characters.');
+        return;
+      }
+      if (normalizeRecoveryAnswer(recoveryAnswer).length < MIN_RECOVERY_ANSWER_LENGTH) {
+        setError(`Please enter a recovery answer (at least ${MIN_RECOVERY_ANSWER_LENGTH} characters).`);
+        return;
+      }
     }
     const cleanTotp = totpCode.replace(/[\s-]+/g, '');
     if (enableTotp && !/^\d{6}$/.test(cleanTotp)) {
       setError(
-        'Enter the 6-digit code shown in Microsoft Authenticator (or toggle off Microsoft Authenticator if you want to link it later).'
+        'Enter the 6-digit code shown in Microsoft Authenticator (or uncheck Microsoft Authenticator if you only want to use your Recovery Question).'
       );
       return;
     }
@@ -739,9 +752,16 @@ export function PasswordVault({ user }: { user: User }) {
     try {
       const { key, setup } = await initializeVaultV2({
         passphrase,
-        recoveryQuestion: trimmedQuestion,
-        recoveryAnswer,
-        recoveryPepper: enrollment.recoveryPepper,
+        enableQuestion,
+        ...(enableQuestion
+          ? {
+              recoveryQuestion: trimmedQuestion,
+              recoveryAnswer,
+              recoveryPepper: enrollment.recoveryPepper,
+            }
+          : {}),
+        enableTotp,
+        ...(enableTotp ? { totpWrapKey: enrollment.totpWrapKey } : {}),
         userId: user.uid,
         vaultId: enrollment.vaultId,
       });
@@ -767,9 +787,11 @@ export function PasswordVault({ user }: { user: User }) {
       setSetupStep(1);
       setShowMaster(false);
       setNotice(
-        enableTotp
-          ? 'Encrypted Password Vault created with Recovery Question + Microsoft Authenticator! You can reset your Master Passphrase anytime without losing saved passwords.'
-          : 'Encrypted Password Vault created with Recovery Question enabled! You can also link Microsoft Authenticator anytime from Recovery Settings.'
+        enableQuestion && enableTotp
+          ? 'Encrypted Password Vault created! You can reset your Master Passphrase using EITHER your Recovery Question OR Microsoft Authenticator without losing saved passwords.'
+          : enableTotp
+            ? 'Encrypted Password Vault created with Microsoft Authenticator recovery! You can reset your Master Passphrase anytime without losing saved passwords.'
+            : 'Encrypted Password Vault created with Recovery Question enabled! You can also add Microsoft Authenticator anytime from Recovery Options.'
       );
     } catch (err) {
       if (!mountedRef.current || epoch !== lockEpochRef.current) return;
@@ -863,6 +885,10 @@ export function PasswordVault({ user }: { user: User }) {
       if (!meta.recoverable) {
         lockedModeRef.current = 'wipe';
         setLockedMode('wipe');
+      } else if (meta.questionRecoveryAvailable) {
+        setRecoverMethod('question');
+      } else if (meta.totpRecoveryAvailable) {
+        setRecoverMethod('totp');
       }
     } catch (err) {
       if (!mountedRef.current || epoch !== lockEpochRef.current || lockedModeRef.current !== 'recover') {
@@ -876,31 +902,44 @@ export function PasswordVault({ user }: { user: User }) {
     }
   }
 
-  // Non-Destructive Master Passphrase Reset: preserves ALL saved passwords!
+  // Non-Destructive Master Passphrase Reset via EITHER Recovery Question OR Microsoft Authenticator
   async function handleNonDestructiveRecover(e: FormEvent) {
     e.preventDefault();
-    if (
-      authBusyRef.current ||
-      !recoveryMeta?.recoverable ||
-      !recoveryMeta.recoverySalt ||
-      !recoveryMeta.recoveryIterations ||
-      !recoveryMeta.vaultId
-    ) {
+    if (authBusyRef.current || !recoveryMeta?.recoverable || !recoveryMeta.vaultId) {
       return;
     }
 
     setError(null);
     setNotice(null);
 
-    if (normalizeRecoveryAnswer(recoverAnswer).length < MIN_RECOVERY_ANSWER_LENGTH) {
-      setError('Please enter your recovery answer.');
-      return;
-    }
+    const activeMethod: 'question' | 'totp' =
+      recoverMethod === 'totp' && recoveryMeta.totpRecoveryAvailable
+        ? 'totp'
+        : recoveryMeta.questionRecoveryAvailable
+          ? 'question'
+          : 'totp';
+
     const cleanTotp = recoverTotpCode.replace(/[\s-]+/g, '');
-    if (recoveryMeta.totpEnabled && !/^\d{6}$/.test(cleanTotp)) {
-      setError('Enter the 6-digit code from Microsoft Authenticator.');
-      return;
+    if (activeMethod === 'question') {
+      if (!recoveryMeta.recoverySalt || !recoveryMeta.recoveryIterations) {
+        setError('Recovery Question is not configured on this vault.');
+        return;
+      }
+      if (normalizeRecoveryAnswer(recoverAnswer).length < MIN_RECOVERY_ANSWER_LENGTH) {
+        setError('Please enter your recovery answer.');
+        return;
+      }
+    } else {
+      if (!recoveryMeta.totpRecoveryAvailable) {
+        setError('Standalone Microsoft Authenticator recovery is not active on this vault.');
+        return;
+      }
+      if (!/^\d{6}$/.test(cleanTotp)) {
+        setError('Enter the 6-digit code from Microsoft Authenticator.');
+        return;
+      }
     }
+
     if (recoverNewPassphrase.length < MIN_MASTER_PASSPHRASE_LENGTH) {
       setError(`New Master Passphrase must be at least ${MIN_MASTER_PASSPHRASE_LENGTH} characters.`);
       return;
@@ -916,33 +955,32 @@ export function PasswordVault({ user }: { user: User }) {
 
     let clientWrapSecret: Uint8Array<ArrayBuffer> | null = null;
     try {
-      const recSalt = base64ToBytes(recoveryMeta.recoverySalt);
-      const material = await deriveRecoveryMaterial(
-        recoverAnswer,
-        recSalt,
-        recoveryMeta.recoveryIterations
-      );
-      clientWrapSecret = material.clientWrapSecret;
+      let challengePayload:
+        | { method: 'question'; proofHash: string }
+        | { method: 'totp'; totpCode: string };
+
+      if (activeMethod === 'question') {
+        const recSalt = base64ToBytes(recoveryMeta.recoverySalt!);
+        const material = await deriveRecoveryMaterial(
+          recoverAnswer,
+          recSalt,
+          recoveryMeta.recoveryIterations!
+        );
+        clientWrapSecret = material.clientWrapSecret;
+        challengePayload = { method: 'question', proofHash: material.proofHash };
+      } else {
+        challengePayload = { method: 'totp', totpCode: cleanTotp };
+      }
 
       let forceFresh = false;
       let challengeRes;
       try {
-        challengeRes = await submitPasswordRecoveryChallenge(user, {
-          proofHash: material.proofHash,
-          ...(recoveryMeta.totpEnabled ? { totpCode: cleanTotp } : {}),
-        });
+        challengeRes = await submitPasswordRecoveryChallenge(user, challengePayload);
       } catch (err) {
         if (err instanceof ApiClientError && err.code === 'RECENT_AUTH_REQUIRED') {
           await reauthWithGoogle(user);
           forceFresh = true;
-          challengeRes = await submitPasswordRecoveryChallenge(
-            user,
-            {
-              proofHash: material.proofHash,
-              ...(recoveryMeta.totpEnabled ? { totpCode: cleanTotp } : {}),
-            },
-            true
-          );
+          challengeRes = await submitPasswordRecoveryChallenge(user, challengePayload, true);
         } else {
           throw err;
         }
@@ -950,15 +988,26 @@ export function PasswordVault({ user }: { user: User }) {
 
       if (!mountedRef.current || epoch !== lockEpochRef.current) return;
 
-      const { key, masterEnvelope } = await recoverAndRewrapVaultV2({
-        clientWrapSecret,
-        recoveryPepper: challengeRes.recoveryPepper,
-        recoveryWrappedDek: challengeRes.recoveryWrappedDek,
-        recoveryWrappedDekIv: challengeRes.recoveryWrappedDekIv,
-        newPassphrase: recoverNewPassphrase,
-        userId: user.uid,
-        vaultId: challengeRes.vaultId,
-      });
+      const rewrapped =
+        challengeRes.method === 'totp'
+          ? await recoverWithTotpAndRewrapVaultV2({
+              totpWrapKey: challengeRes.totpWrapKey,
+              totpWrappedDek: challengeRes.totpWrappedDek,
+              totpWrappedDekIv: challengeRes.totpWrappedDekIv,
+              newPassphrase: recoverNewPassphrase,
+              userId: user.uid,
+              vaultId: challengeRes.vaultId,
+            })
+          : await recoverAndRewrapVaultV2({
+              clientWrapSecret: clientWrapSecret!,
+              recoveryPepper: challengeRes.recoveryPepper,
+              recoveryWrappedDek: challengeRes.recoveryWrappedDek,
+              recoveryWrappedDekIv: challengeRes.recoveryWrappedDekIv,
+              newPassphrase: recoverNewPassphrase,
+              userId: user.uid,
+              vaultId: challengeRes.vaultId,
+            });
+      const { key, masterEnvelope } = rewrapped;
 
       let completed;
       try {
@@ -1080,7 +1129,7 @@ export function PasswordVault({ user }: { user: User }) {
     setError(null);
     setNotice(null);
     setSettingsCurrentPass('');
-    setSettingsCurrentTotp('');
+    setSettingsEnableQuestion(mode === 'upgrade' ? true : Boolean(config.questionRecoveryAvailable || !config.totpEnabled));
     setSettingsQuestion(config.recoveryQuestion ?? RECOVERY_QUESTION_PRESETS[0]!);
     setSettingsAnswer('');
     setSettingsEnableTotp(mode === 'upgrade' ? true : Boolean(config.totpEnabled));
@@ -1109,6 +1158,7 @@ export function PasswordVault({ user }: { user: User }) {
         enrollmentId: init.enrollmentId,
         vaultId: init.vaultId,
         recoveryPepper: init.recoveryPepper,
+        totpWrapKey: init.totpWrapKey,
         totpSecretBase32: init.totpSecretBase32,
         otpauthUri: init.otpauthUri,
         expiresAtMs: Date.now() + init.expiresInSeconds * 1000,
@@ -1130,26 +1180,26 @@ export function PasswordVault({ user }: { user: User }) {
     setError(null);
     setNotice(null);
 
-    const trimmedQuestion = settingsQuestion.trim();
-    if (trimmedQuestion.length < 5 || trimmedQuestion.length > 160) {
-      setError('Recovery question must be between 5 and 160 characters.');
+    if (!settingsEnableQuestion && !settingsEnableTotp) {
+      setError(
+        'Enable at least one recovery option (Personal Recovery Question or Microsoft Authenticator).'
+      );
       return;
     }
-    if (normalizeRecoveryAnswer(settingsAnswer).length < MIN_RECOVERY_ANSWER_LENGTH) {
-      setError(`Recovery answer must be at least ${MIN_RECOVERY_ANSWER_LENGTH} characters.`);
-      return;
+
+    const trimmedQuestion = settingsQuestion.trim();
+    if (settingsEnableQuestion) {
+      if (trimmedQuestion.length < 5 || trimmedQuestion.length > 160) {
+        setError('Recovery question must be between 5 and 160 characters.');
+        return;
+      }
+      if (normalizeRecoveryAnswer(settingsAnswer).length < MIN_RECOVERY_ANSWER_LENGTH) {
+        setError(`Recovery answer must be at least ${MIN_RECOVERY_ANSWER_LENGTH} characters.`);
+        return;
+      }
     }
     if (settingsCurrentPass.length < MIN_MASTER_PASSPHRASE_LENGTH) {
       setError('Enter your current Master Passphrase to confirm this change.');
-      return;
-    }
-    const cleanCurrentTotp = settingsCurrentTotp.replace(/[\s-]+/g, '');
-    if (
-      settingsModalMode === 'update_recovery' &&
-      config.totpEnabled &&
-      !/^\d{6}$/.test(cleanCurrentTotp)
-    ) {
-      setError('Enter your current 6-digit Microsoft Authenticator code to confirm this change.');
       return;
     }
     const cleanTotp = settingsTotpCode.replace(/[\s-]+/g, '');
@@ -1166,9 +1216,16 @@ export function PasswordVault({ user }: { user: User }) {
         const recEnvelope = await rewrapRecoveryEnvelopeV2({
           currentPassphrase: settingsCurrentPass,
           config,
-          newRecoveryQuestion: trimmedQuestion,
-          newRecoveryAnswer: settingsAnswer,
-          newRecoveryPepper: settingsEnrollment.recoveryPepper,
+          enableQuestion: settingsEnableQuestion,
+          ...(settingsEnableQuestion
+            ? {
+                newRecoveryQuestion: trimmedQuestion,
+                newRecoveryAnswer: settingsAnswer,
+                newRecoveryPepper: settingsEnrollment.recoveryPepper,
+              }
+            : {}),
+          enableTotp: settingsEnableTotp,
+          ...(settingsEnableTotp ? { newTotpWrapKey: settingsEnrollment.totpWrapKey } : {}),
           userId: user.uid,
         });
 
@@ -1176,7 +1233,6 @@ export function PasswordVault({ user }: { user: User }) {
           enrollmentId: settingsEnrollment.enrollmentId,
           vaultId: config.vaultId,
           ...recEnvelope,
-          ...(config.totpEnabled ? { currentTotpCode: cleanCurrentTotp } : {}),
           enableTotp: settingsEnableTotp,
           ...(settingsEnableTotp ? { totpCode: cleanTotp } : {}),
         };
@@ -1197,9 +1253,11 @@ export function PasswordVault({ user }: { user: User }) {
         setConfig(res.config);
         closeSettingsModal();
         setNotice(
-          settingsEnableTotp
-            ? 'Recovery Question & Microsoft Authenticator 2FA updated!'
-            : 'Recovery Question updated (Microsoft Authenticator disabled).'
+          settingsEnableQuestion && settingsEnableTotp
+            ? 'Recovery options saved! You can now reset your Master Passphrase using EITHER your Recovery Question OR Microsoft Authenticator.'
+            : settingsEnableTotp
+              ? 'Microsoft Authenticator recovery saved!'
+              : 'Personal Recovery Question updated!'
         );
       } else if (settingsModalMode === 'upgrade') {
         await unlockVaultCrypto(settingsCurrentPass, user.uid, config);
@@ -1212,9 +1270,16 @@ export function PasswordVault({ user }: { user: User }) {
 
         const { key: newDek, setup } = await initializeVaultV2({
           passphrase: settingsCurrentPass,
-          recoveryQuestion: trimmedQuestion,
-          recoveryAnswer: settingsAnswer,
-          recoveryPepper: settingsEnrollment.recoveryPepper,
+          enableQuestion: settingsEnableQuestion,
+          ...(settingsEnableQuestion
+            ? {
+                recoveryQuestion: trimmedQuestion,
+                recoveryAnswer: settingsAnswer,
+                recoveryPepper: settingsEnrollment.recoveryPepper,
+              }
+            : {}),
+          enableTotp: settingsEnableTotp,
+          ...(settingsEnableTotp ? { totpWrapKey: settingsEnrollment.totpWrapKey } : {}),
           userId: user.uid,
           vaultId: config.vaultId,
         });
@@ -2043,12 +2108,12 @@ export function PasswordVault({ user }: { user: User }) {
           ) : (
             <>
               <h3 className="mt-5 text-lg font-semibold text-white">
-                Set up Password Recovery (Never Lose Your Passwords)
+                Set up Password Recovery Options (Never Lose Your Passwords)
               </h3>
               <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-                If you ever forget your Master Passphrase, answer your personal question (and enter
-                your Microsoft Authenticator code if linked) to reset it while keeping every saved
-                password safe.
+                Enable one or both recovery options below. If you forget your Master Passphrase
+                later, you can choose <strong className="text-emerald-300">either</strong> option to
+                reset it while keeping all saved passwords safe.
               </p>
 
               <form
@@ -2056,95 +2121,119 @@ export function PasswordVault({ user }: { user: User }) {
                 onSubmit={(e) => void handleCompleteSetupV2(e)}
                 className="mt-5 space-y-5"
               >
-                {/* Recovery Question & Answer */}
+                {/* Option 1: Personal Recovery Question & Answer */}
                 <div className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/40 p-4">
-                  <div>
-                    <label
-                      htmlFor="rec-question"
-                      className="mb-1.5 block text-xs font-medium text-slate-200"
-                    >
-                      1. Personal Recovery Question *
-                    </label>
-                    <div className="mb-2 flex flex-wrap gap-1.5">
-                      {RECOVERY_QUESTION_PRESETS.map((q) => (
-                        <button
-                          key={q}
-                          type="button"
-                          onClick={() => setRecoveryQuestion(q)}
-                          className={`rounded-lg border px-2 py-1 text-[11px] transition ${
-                            recoveryQuestion === q
-                              ? 'border-indigo-400/50 bg-indigo-500/20 text-indigo-200'
-                              : 'border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          {q}
-                        </button>
-                      ))}
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <span className="text-xs font-semibold text-white">
+                        Option 1: Personal Recovery Question
+                      </span>
+                      <p className="mt-0.5 text-[11px] text-slate-400">
+                        Reset your Master Passphrase simply by answering your personal question.
+                      </p>
                     </div>
-                    <input
-                      id="rec-question"
-                      type="text"
-                      required
-                      minLength={5}
-                      maxLength={160}
-                      value={recoveryQuestion}
-                      onChange={(e) => setRecoveryQuestion(e.target.value)}
-                      placeholder="e.g. Who is your favorite person?"
-                      className="w-full rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
-                    />
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-indigo-200">
+                      <input
+                        type="checkbox"
+                        checked={enableQuestion}
+                        onChange={(e) => setEnableQuestion(e.target.checked)}
+                        className="h-4 w-4 accent-indigo-500"
+                      />
+                      Enable
+                    </label>
                   </div>
 
-                  <div>
-                    <label
-                      htmlFor="rec-answer"
-                      className="mb-1.5 block text-xs font-medium text-slate-200"
-                    >
-                      Your Secret Answer * (never stored in plaintext)
-                    </label>
-                    <div className="relative">
-                      <input
-                        id="rec-answer"
-                        type={showRecoveryAnswer ? 'text' : 'password'}
-                        required
-                        minLength={MIN_RECOVERY_ANSWER_LENGTH}
-                        maxLength={200}
-                        autoComplete="off"
-                        data-1p-ignore="true"
-                        data-lpignore="true"
-                        value={recoveryAnswer}
-                        onChange={(e) => setRecoveryAnswer(e.target.value)}
-                        placeholder="Enter your answer (not case-sensitive)"
-                        className="w-full rounded-xl border border-slate-800 bg-slate-950 py-2 pl-3 pr-10 text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowRecoveryAnswer((v) => !v)}
-                        aria-label={showRecoveryAnswer ? 'Hide answer' : 'Show answer'}
-                        className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
-                      >
-                        {showRecoveryAnswer ? (
-                          <EyeOff className="h-4 w-4" />
-                        ) : (
-                          <Eye className="h-4 w-4" />
-                        )}
-                      </button>
+                  {enableQuestion ? (
+                    <div className="space-y-3 border-t border-slate-800 pt-3">
+                      <div>
+                        <label
+                          htmlFor="rec-question"
+                          className="mb-1.5 block text-xs font-medium text-slate-200"
+                        >
+                          Personal Recovery Question *
+                        </label>
+                        <div className="mb-2 flex flex-wrap gap-1.5">
+                          {RECOVERY_QUESTION_PRESETS.map((q) => (
+                            <button
+                              key={q}
+                              type="button"
+                              onClick={() => setRecoveryQuestion(q)}
+                              className={`rounded-lg border px-2 py-1 text-[11px] transition ${
+                                recoveryQuestion === q
+                                  ? 'border-indigo-400/50 bg-indigo-500/20 text-indigo-200'
+                                  : 'border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {q}
+                            </button>
+                          ))}
+                        </div>
+                        <input
+                          id="rec-question"
+                          type="text"
+                          required={enableQuestion}
+                          minLength={5}
+                          maxLength={160}
+                          value={recoveryQuestion}
+                          onChange={(e) => setRecoveryQuestion(e.target.value)}
+                          placeholder="e.g. Who is your favorite person?"
+                          className="w-full rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="rec-answer"
+                          className="mb-1.5 block text-xs font-medium text-slate-200"
+                        >
+                          Your Secret Answer * (never stored in plaintext)
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="rec-answer"
+                            type={showRecoveryAnswer ? 'text' : 'password'}
+                            required={enableQuestion}
+                            minLength={MIN_RECOVERY_ANSWER_LENGTH}
+                            maxLength={200}
+                            autoComplete="off"
+                            data-1p-ignore="true"
+                            data-lpignore="true"
+                            value={recoveryAnswer}
+                            onChange={(e) => setRecoveryAnswer(e.target.value)}
+                            placeholder="Enter your answer (not case-sensitive)"
+                            className="w-full rounded-xl border border-slate-800 bg-slate-950 py-2 pl-3 pr-10 text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowRecoveryAnswer((v) => !v)}
+                            aria-label={showRecoveryAnswer ? 'Hide answer' : 'Show answer'}
+                            className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                          >
+                            {showRecoveryAnswer ? (
+                              <EyeOff className="h-4 w-4" />
+                            ) : (
+                              <Eye className="h-4 w-4" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
                     </div>
-                  </div>
+                  ) : null}
                 </div>
 
-                {/* Optional Microsoft Authenticator (Recommended) */}
+                {/* Option 2: Microsoft Authenticator */}
                 <div className="space-y-3 rounded-2xl border border-emerald-500/25 bg-emerald-500/[0.04] p-4">
                   <div className="flex items-start justify-between gap-3">
                     <div>
                       <div className="flex items-center gap-2">
                         <Smartphone className="h-4 w-4 text-emerald-300" />
                         <span className="text-xs font-semibold text-white">
-                          2. Microsoft Authenticator (Recommended)
+                          Option 2: Microsoft Authenticator
                         </span>
                       </div>
                       <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
-                        Adds a 6-digit verification code from your phone before anyone can reset
-                        your Master Passphrase. Optional — you can also link it later.
+                        Reset your Master Passphrase using a 6-digit code from Microsoft
+                        Authenticator—as an independent alternative to your recovery question.
                       </p>
                     </div>
                     <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-emerald-200">
@@ -2340,8 +2429,8 @@ export function PasswordVault({ user }: { user: User }) {
                 Reset Master Passphrase
               </h3>
               <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                Verify your identity below to choose a new Master Passphrase. Your saved logins will{' '}
-                <strong className="text-emerald-300">NOT be wiped</strong>.
+                Choose a verification method below to set a new Master Passphrase. Your saved
+                passwords will <strong className="text-emerald-300">NOT be wiped</strong>.
               </p>
 
               {loadingRecoveryMeta || !recoveryMeta ? (
@@ -2352,60 +2441,124 @@ export function PasswordVault({ user }: { user: User }) {
                   onSubmit={(e) => void handleNonDestructiveRecover(e)}
                   className="mt-5 space-y-4"
                 >
-                  <div className="rounded-xl border border-indigo-500/25 bg-indigo-500/[0.06] px-3.5 py-2.5">
-                    <span className="block text-[10px] uppercase tracking-wider text-indigo-300">
-                      Your Recovery Question
-                    </span>
-                    <p className="mt-0.5 text-sm font-medium text-white">
-                      {recoveryMeta.recoveryQuestion}
-                    </p>
-                  </div>
+                  {/* Independent Either/Or Verification Method Selector */}
+                  {recoveryMeta.questionRecoveryAvailable && recoveryMeta.totpRecoveryAvailable ? (
+                    <div className="space-y-1.5">
+                      <span className="block text-[11px] font-medium text-slate-300">
+                        Choose how you want to verify (only one needed):
+                      </span>
+                      <div
+                        role="tablist"
+                        aria-label="Choose verification method"
+                        className="grid grid-cols-2 gap-2 rounded-2xl border border-slate-800 bg-slate-900/70 p-1.5"
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={recoverMethod === 'question'}
+                          onClick={() => {
+                            setError(null);
+                            setRecoverMethod('question');
+                          }}
+                          className={`flex items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition ${
+                            recoverMethod === 'question'
+                              ? 'bg-indigo-600 text-white shadow-sm'
+                              : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                          }`}
+                        >
+                          <KeyRound className="h-3.5 w-3.5" />
+                          Recovery Question
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={recoverMethod === 'totp'}
+                          onClick={() => {
+                            setError(null);
+                            setRecoverMethod('totp');
+                          }}
+                          className={`flex items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition ${
+                            recoverMethod === 'totp'
+                              ? 'bg-emerald-600 text-white shadow-sm'
+                              : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                          }`}
+                        >
+                          <Smartphone className="h-3.5 w-3.5" />
+                          Microsoft Authenticator
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
 
-                  <div>
-                    <label
-                      htmlFor="recover-answer"
-                      className="mb-1.5 block text-xs font-medium text-slate-300"
-                    >
-                      Your Answer *
-                    </label>
-                    <input
-                      id="recover-answer"
-                      type={showRecoverSecrets ? 'text' : 'password'}
-                      required
-                      autoFocus
-                      autoComplete="off"
-                      data-1p-ignore="true"
-                      data-lpignore="true"
-                      value={recoverAnswer}
-                      onChange={(e) => setRecoverAnswer(e.target.value)}
-                      placeholder="Enter your secret answer"
-                      className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 outline-none focus:border-indigo-500"
-                    />
-                  </div>
+                  {recoveryMeta.totpNeedsSync ? (
+                    <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                      Reset with your <strong>Recovery Question</strong> below now (no authenticator
+                      code required). After unlocking, save <strong>Recovery Options</strong> once to
+                      also enable standalone Microsoft Authenticator resets.
+                    </div>
+                  ) : null}
 
-                  {recoveryMeta.totpEnabled ? (
-                    <div>
+                  {recoverMethod === 'question' && recoveryMeta.questionRecoveryAvailable ? (
+                    <>
+                      <div className="rounded-xl border border-indigo-500/25 bg-indigo-500/[0.06] px-3.5 py-2.5">
+                        <span className="block text-[10px] uppercase tracking-wider text-indigo-300">
+                          Your Recovery Question
+                        </span>
+                        <p className="mt-0.5 text-sm font-medium text-white">
+                          {recoveryMeta.recoveryQuestion}
+                        </p>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="recover-answer"
+                          className="mb-1.5 block text-xs font-medium text-slate-300"
+                        >
+                          Your Answer *
+                        </label>
+                        <input
+                          id="recover-answer"
+                          type={showRecoverSecrets ? 'text' : 'password'}
+                          required
+                          autoFocus
+                          autoComplete="off"
+                          data-1p-ignore="true"
+                          data-lpignore="true"
+                          value={recoverAnswer}
+                          onChange={(e) => setRecoverAnswer(e.target.value)}
+                          placeholder="Enter your secret answer"
+                          className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 outline-none focus:border-indigo-500"
+                        />
+                      </div>
+                    </>
+                  ) : (
+                    <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.05] p-4 space-y-2.5">
                       <label
                         htmlFor="recover-totp"
-                        className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-300"
+                        className="flex items-center gap-1.5 text-xs font-medium text-emerald-200"
                       >
-                        <Smartphone className="h-3.5 w-3.5 text-emerald-300" />
+                        <Smartphone className="h-4 w-4 text-emerald-300" />
                         Microsoft Authenticator 6-Digit Code *
                       </label>
+                      <p className="text-[11px] text-slate-400">
+                        Open Microsoft Authenticator on your phone and enter the current 6-digit
+                        code for MediaVault—no recovery question answer needed.
+                      </p>
                       <input
                         id="recover-totp"
                         type="text"
                         inputMode="numeric"
                         required
+                        autoFocus
                         maxLength={12}
                         autoComplete="one-time-code"
                         value={recoverTotpCode}
                         onChange={(e) => setRecoverTotpCode(e.target.value)}
                         placeholder="000000"
-                        className="w-44 rounded-xl border border-emerald-500/35 bg-slate-900 px-3.5 py-2.5 text-center font-mono text-sm tracking-[0.25em] text-white outline-none focus:border-emerald-400"
+                        className="w-44 rounded-xl border border-emerald-500/35 bg-slate-950 px-3.5 py-2.5 text-center font-mono text-sm tracking-[0.25em] text-white outline-none focus:border-emerald-400"
                       />
                     </div>
-                  ) : null}
+                  )}
 
                   <div className="border-t border-slate-800 pt-4 space-y-3">
                     <div>
@@ -2610,8 +2763,9 @@ export function PasswordVault({ user }: { user: User }) {
                   Enable Non-Destructive Master Passphrase Reset
                 </p>
                 <p className="text-amber-200/85">
-                  Upgrade your vault in one step to add a Favorite Person recovery question and
-                  optional Microsoft Authenticator so you never lose saved passwords on reset.
+                  Upgrade your vault in one step to add a Recovery Question and/or Microsoft
+                  Authenticator so you can reset your Master Passphrase using either option without
+                  losing saved passwords.
                 </p>
               </div>
               <button
@@ -2620,6 +2774,26 @@ export function PasswordVault({ user }: { user: User }) {
                 className="shrink-0 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:bg-amber-400"
               >
                 Enable Recovery
+              </button>
+            </div>
+          ) : config && config.version === 2 && config.totpNeedsSync ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-100">
+              <div className="space-y-0.5">
+                <p className="font-semibold text-white">
+                  Activate Standalone Microsoft Authenticator Reset
+                </p>
+                <p className="text-emerald-200/85">
+                  Save your Recovery Options once so you can choose either your Recovery Question or
+                  Microsoft Authenticator independently when resetting your Master Passphrase.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={settingsBusy}
+                onClick={() => void openRecoverySettingsModal('update_recovery')}
+                className="shrink-0 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+              >
+                Activate Now
               </button>
             </div>
           ) : null}
@@ -3766,93 +3940,94 @@ export function PasswordVault({ user }: { user: User }) {
                   />
                 </div>
 
-                {settingsModalMode === 'update_recovery' && config?.totpEnabled ? (
-                  <div>
-                    <label
-                      htmlFor="settings-cur-totp"
-                      className="mb-1 flex items-center gap-1.5 text-xs font-medium text-slate-300"
-                    >
-                      <Smartphone className="h-3.5 w-3.5 text-amber-300" />
-                      Current Microsoft Authenticator 6-Digit Code *
-                    </label>
+                <p className="text-[11px] leading-relaxed text-slate-400">
+                  Enable one or both recovery options below—when resetting your Master Passphrase,
+                  you can pick <strong className="text-emerald-300">either</strong> option (not both
+                  required).
+                </p>
+
+                <div className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/40 p-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                      <KeyRound className="h-4 w-4 text-indigo-300" />
+                      Option 1: Personal Recovery Question
+                    </span>
                     <input
-                      id="settings-cur-totp"
-                      type="text"
-                      inputMode="numeric"
-                      required
-                      maxLength={12}
-                      autoComplete="one-time-code"
-                      value={settingsCurrentTotp}
-                      onChange={(e) => setSettingsCurrentTotp(e.target.value)}
-                      placeholder="000000"
-                      className="w-40 rounded-xl border border-amber-500/35 bg-slate-900 px-3 py-2 text-center font-mono text-sm tracking-[0.25em] text-white outline-none focus:border-amber-400"
+                      type="checkbox"
+                      checked={settingsEnableQuestion}
+                      onChange={(e) => setSettingsEnableQuestion(e.target.checked)}
+                      className="h-4 w-4 accent-indigo-500"
                     />
                   </div>
-                ) : null}
 
-                <div>
-                  <label
-                    htmlFor="settings-question"
-                    className="mb-1 block text-xs font-medium text-slate-300"
-                  >
-                    Personal Recovery Question *
-                  </label>
-                  <div className="mb-2 flex flex-wrap gap-1.5">
-                    {RECOVERY_QUESTION_PRESETS.map((q) => (
-                      <button
-                        key={q}
-                        type="button"
-                        onClick={() => setSettingsQuestion(q)}
-                        className={`rounded-lg border px-2 py-1 text-[11px] transition ${
-                          settingsQuestion === q
-                            ? 'border-indigo-400/50 bg-indigo-500/20 text-indigo-200'
-                            : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200'
-                        }`}
-                      >
-                        {q}
-                      </button>
-                    ))}
-                  </div>
-                  <input
-                    id="settings-question"
-                    type="text"
-                    required
-                    minLength={5}
-                    maxLength={160}
-                    value={settingsQuestion}
-                    onChange={(e) => setSettingsQuestion(e.target.value)}
-                    className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-white outline-none focus:border-indigo-500"
-                  />
-                </div>
+                  {settingsEnableQuestion ? (
+                    <div className="space-y-3 border-t border-slate-800 pt-3">
+                      <div>
+                        <label
+                          htmlFor="settings-question"
+                          className="mb-1 block text-xs font-medium text-slate-300"
+                        >
+                          Personal Recovery Question *
+                        </label>
+                        <div className="mb-2 flex flex-wrap gap-1.5">
+                          {RECOVERY_QUESTION_PRESETS.map((q) => (
+                            <button
+                              key={q}
+                              type="button"
+                              onClick={() => setSettingsQuestion(q)}
+                              className={`rounded-lg border px-2 py-1 text-[11px] transition ${
+                                settingsQuestion === q
+                                  ? 'border-indigo-400/50 bg-indigo-500/20 text-indigo-200'
+                                  : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {q}
+                            </button>
+                          ))}
+                        </div>
+                        <input
+                          id="settings-question"
+                          type="text"
+                          required={settingsEnableQuestion}
+                          minLength={5}
+                          maxLength={160}
+                          value={settingsQuestion}
+                          onChange={(e) => setSettingsQuestion(e.target.value)}
+                          className="w-full rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-white outline-none focus:border-indigo-500"
+                        />
+                      </div>
 
-                <div>
-                  <label
-                    htmlFor="settings-answer"
-                    className="mb-1 block text-xs font-medium text-slate-300"
-                  >
-                    Secret Recovery Answer *
-                  </label>
-                  <input
-                    id="settings-answer"
-                    type="password"
-                    required
-                    minLength={MIN_RECOVERY_ANSWER_LENGTH}
-                    maxLength={200}
-                    autoComplete="off"
-                    data-1p-ignore="true"
-                    data-lpignore="true"
-                    value={settingsAnswer}
-                    onChange={(e) => setSettingsAnswer(e.target.value)}
-                    placeholder="Enter your recovery answer"
-                    className="w-full rounded-xl border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
-                  />
+                      <div>
+                        <label
+                          htmlFor="settings-answer"
+                          className="mb-1 block text-xs font-medium text-slate-300"
+                        >
+                          Secret Recovery Answer *
+                        </label>
+                        <input
+                          id="settings-answer"
+                          type="password"
+                          required={settingsEnableQuestion}
+                          minLength={MIN_RECOVERY_ANSWER_LENGTH}
+                          maxLength={200}
+                          autoComplete="off"
+                          data-1p-ignore="true"
+                          data-lpignore="true"
+                          value={settingsAnswer}
+                          onChange={(e) => setSettingsAnswer(e.target.value)}
+                          placeholder="Enter your recovery answer"
+                          className="w-full rounded-xl border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-indigo-500"
+                        />
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
 
                 <div className="space-y-3 rounded-2xl border border-emerald-500/25 bg-emerald-500/[0.04] p-3.5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="flex items-center gap-1.5 text-xs font-semibold text-white">
                       <Smartphone className="h-4 w-4 text-emerald-300" />
-                      Link Microsoft Authenticator (6-digit code)
+                      Option 2: Microsoft Authenticator (6-digit code)
                     </span>
                     <input
                       type="checkbox"

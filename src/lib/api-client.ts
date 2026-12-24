@@ -398,6 +398,7 @@ export async function initPasswordVaultSetup(
   enrollmentId: string;
   vaultId: string;
   recoveryPepper: string;
+  totpWrapKey: string;
   totpSecretBase32: string;
   otpauthUri: string;
   expiresInSeconds: number;
@@ -422,14 +423,17 @@ export async function setupPasswordVaultV2(
     masterWrappedDek: string;
     masterWrappedDekIv: string;
     dekProof: string;
-    recoveryQuestion: string;
-    recoverySalt: string;
-    recoveryIterations: number;
-    proofHash: string;
-    recoveryWrappedDek: string;
-    recoveryWrappedDekIv: string;
+    enableQuestion: boolean;
+    recoveryQuestion?: string;
+    recoverySalt?: string;
+    recoveryIterations?: number;
+    proofHash?: string;
+    recoveryWrappedDek?: string;
+    recoveryWrappedDekIv?: string;
     enableTotp: boolean;
     totpCode?: string;
+    totpWrappedDek?: string;
+    totpWrappedDekIv?: string;
     version: 2;
   }
 ): Promise<{ configured: boolean; config: PublicVaultConfig }> {
@@ -449,18 +453,33 @@ export async function fetchPasswordRecoveryMeta(user: User): Promise<PublicRecov
   return parseApiResponse(res);
 }
 
+export type PasswordRecoveryChallengeResponse =
+  | {
+      method: 'question';
+      grantId: string;
+      vaultId: string;
+      recoveryPepper: string;
+      recoveryWrappedDek: string;
+      recoveryWrappedDekIv: string;
+      expiresInSeconds: number;
+    }
+  | {
+      method: 'totp';
+      grantId: string;
+      vaultId: string;
+      totpWrapKey: string;
+      totpWrappedDek: string;
+      totpWrappedDekIv: string;
+      expiresInSeconds: number;
+    };
+
 export async function submitPasswordRecoveryChallenge(
   user: User,
-  payload: { proofHash: string; totpCode?: string },
+  payload:
+    | { method: 'question'; proofHash: string }
+    | { method: 'totp'; totpCode: string },
   forceRefreshToken = false
-): Promise<{
-  grantId: string;
-  vaultId: string;
-  recoveryPepper: string;
-  recoveryWrappedDek: string;
-  recoveryWrappedDekIv: string;
-  expiresInSeconds: number;
-}> {
+): Promise<PasswordRecoveryChallengeResponse> {
   const res = await fetch('/api/passwords/recovery/challenge', {
     method: 'POST',
     headers: await authHeaders(user, true, forceRefreshToken),
@@ -498,15 +517,17 @@ export async function updatePasswordRecoverySettings(
     enrollmentId: string;
     vaultId: string;
     dekProof: string;
-    currentTotpCode?: string;
-    recoveryQuestion: string;
-    recoverySalt: string;
-    recoveryIterations: number;
-    proofHash: string;
-    recoveryWrappedDek: string;
-    recoveryWrappedDekIv: string;
+    enableQuestion: boolean;
+    recoveryQuestion?: string;
+    recoverySalt?: string;
+    recoveryIterations?: number;
+    proofHash?: string;
+    recoveryWrappedDek?: string;
+    recoveryWrappedDekIv?: string;
     enableTotp: boolean;
     totpCode?: string;
+    totpWrappedDek?: string;
+    totpWrappedDekIv?: string;
   },
   forceRefreshToken = false
 ): Promise<{ updated: boolean; config: PublicVaultConfig }> {
@@ -530,14 +551,17 @@ export async function upgradePasswordVaultV1ToV2(
     masterWrappedDek: string;
     masterWrappedDekIv: string;
     dekProof: string;
-    recoveryQuestion: string;
-    recoverySalt: string;
-    recoveryIterations: number;
-    proofHash: string;
-    recoveryWrappedDek: string;
-    recoveryWrappedDekIv: string;
+    enableQuestion: boolean;
+    recoveryQuestion?: string;
+    recoverySalt?: string;
+    recoveryIterations?: number;
+    proofHash?: string;
+    recoveryWrappedDek?: string;
+    recoveryWrappedDekIv?: string;
     enableTotp: boolean;
     totpCode?: string;
+    totpWrappedDek?: string;
+    totpWrappedDekIv?: string;
     version: 2;
     entries: Array<{ id: string; iv: string; ciphertext: string; version: 2 }>;
   },

@@ -5,7 +5,7 @@ const TOTP_PERIOD_SECONDS = 30;
 const TOTP_DIGITS = 6;
 const HEX_64_PATTERN = /^[0-9a-fA-F]{64}$/;
 
-type ServerSubkeyPurpose = 'totp' | 'pepper' | 'proof-mac' | 'dek-commit';
+type ServerSubkeyPurpose = 'totp' | 'pepper' | 'totp-wrap' | 'proof-mac' | 'dek-commit';
 
 /**
  * Loads the 32-byte server-only VAULT_RECOVERY_SECRET.
@@ -100,9 +100,19 @@ export function generateTotpSecret(): { rawBytes: Buffer; base32: string } {
 }
 
 /**
- * Generates a fresh 256-bit per-user recovery pepper (server custody share).
+ * Generates a fresh 256-bit per-user recovery pepper (server custody share for Recovery Question).
  */
 export function generateRecoveryPepper(): { rawBytes: Buffer; base64: string } {
+  const rawBytes = crypto.randomBytes(32);
+  return { rawBytes, base64: rawBytes.toString('base64') };
+}
+
+/**
+ * Generates a fresh 256-bit server-gated wrap key for standalone Microsoft Authenticator recovery.
+ * Encrypted at rest in Neon with the dedicated HKDF `'totp-wrap'` subkey from VAULT_RECOVERY_SECRET
+ * so Neon alone never holds usable decryption material.
+ */
+export function generateTotpWrapKey(): { rawBytes: Buffer; base64: string } {
   const rawBytes = crypto.randomBytes(32);
   return { rawBytes, base64: rawBytes.toString('base64') };
 }
@@ -168,12 +178,12 @@ export function verifyTotpCode(
 }
 
 /**
- * Encrypts a server-held secret (TOTP seed or recovery pepper) with an HKDF domain-separated
- * AES-256-GCM subkey and AAD bound to (userId, vaultId, purpose).
+ * Encrypts a server-held secret (TOTP seed, recovery pepper, or TOTP wrap key) with an HKDF
+ * domain-separated AES-256-GCM subkey and AAD bound to (userId, vaultId, purpose).
  */
 export function encryptServerSecret(
   plaintext: Buffer,
-  ctx: { userId: string; vaultId: string; purpose: 'totp' | 'pepper' }
+  ctx: { userId: string; vaultId: string; purpose: 'totp' | 'pepper' | 'totp-wrap' }
 ): string {
   const key = deriveServerSubkey(ctx.purpose);
   try {
@@ -194,7 +204,7 @@ export function encryptServerSecret(
 
 export function decryptServerSecret(
   encoded: string,
-  ctx: { userId: string; vaultId: string; purpose: 'totp' | 'pepper' }
+  ctx: { userId: string; vaultId: string; purpose: 'totp' | 'pepper' | 'totp-wrap' }
 ): Buffer {
   const key = deriveServerSubkey(ctx.purpose);
   try {

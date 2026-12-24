@@ -76,12 +76,15 @@ export interface SerializedVaultSetupV2 {
   masterWrappedDek: string;
   masterWrappedDekIv: string;
   dekProof: string;
-  recoveryQuestion: string;
-  recoverySalt: string;
-  recoveryIterations: number;
-  proofHash: string;
-  recoveryWrappedDek: string;
-  recoveryWrappedDekIv: string;
+  enableQuestion: boolean;
+  recoveryQuestion?: string;
+  recoverySalt?: string;
+  recoveryIterations?: number;
+  proofHash?: string;
+  recoveryWrappedDek?: string;
+  recoveryWrappedDekIv?: string;
+  totpWrappedDek?: string;
+  totpWrappedDekIv?: string;
   version: 2;
 }
 
@@ -97,12 +100,15 @@ export interface MasterEnvelopeRotationV2 {
 
 export interface RecoveryEnvelopeUpdateV2 {
   dekProof: string;
-  recoveryQuestion: string;
-  recoverySalt: string;
-  recoveryIterations: number;
-  proofHash: string;
-  recoveryWrappedDek: string;
-  recoveryWrappedDekIv: string;
+  enableQuestion: boolean;
+  recoveryQuestion?: string;
+  recoverySalt?: string;
+  recoveryIterations?: number;
+  proofHash?: string;
+  recoveryWrappedDek?: string;
+  recoveryWrappedDekIv?: string;
+  totpWrappedDek?: string;
+  totpWrappedDekIv?: string;
 }
 
 export interface EncryptedBlob {
@@ -220,7 +226,7 @@ function buildEntryAad(
 }
 
 function buildDekWrapAad(
-  slot: 'master' | 'recovery',
+  slot: 'master' | 'recovery' | 'totp',
   userId: string,
   vaultId: string
 ): Uint8Array<ArrayBuffer> {
@@ -437,6 +443,41 @@ async function deriveRecoveryKek(
   }
 }
 
+/**
+ * Derives a non-extractable AES-256-GCM KEK from the server-gated `totpWrapKey` via HKDF-SHA256
+ * for standalone Microsoft Authenticator recovery (independent of the Recovery Question).
+ */
+async function deriveTotpRecoveryKek(
+  totpWrapKeyBase64: string,
+  userId: string,
+  vaultId: string
+): Promise<CryptoKey> {
+  const wrapKeyBytes = base64ToBytes(totpWrapKeyBase64);
+  if (wrapKeyBytes.byteLength !== 32) {
+    wrapKeyBytes.fill(0);
+    throw new Error('Invalid server authenticator wrap key');
+  }
+  try {
+    const hkdfKey = await getCrypto().subtle.importKey('raw', wrapKeyBytes, 'HKDF', false, [
+      'deriveKey',
+    ]);
+    return await getCrypto().subtle.deriveKey(
+      {
+        name: 'HKDF',
+        hash: 'SHA-256',
+        salt: utf8Bytes(`mediavault:pw-totp-hkdf:v2:${userId}`),
+        info: utf8Bytes(`vault:${vaultId}`),
+      },
+      hkdfKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+  } finally {
+    wrapKeyBytes.fill(0);
+  }
+}
+
 async function createVerifierV2(
   dek: CryptoKey,
   userId: string,
@@ -515,7 +556,7 @@ async function verifySentinelV2(
 async function wrapRawDek(
   kek: CryptoKey,
   rawDek: Uint8Array<ArrayBuffer>,
-  slot: 'master' | 'recovery',
+  slot: 'master' | 'recovery' | 'totp',
   userId: string,
   vaultId: string
 ): Promise<{ wrapped: string; iv: string }> {
@@ -539,7 +580,7 @@ async function unwrapRawDek(
   kek: CryptoKey,
   wrappedB64: string,
   ivB64: string,
-  slot: 'master' | 'recovery',
+  slot: 'master' | 'recovery' | 'totp',
   userId: string,
   vaultId: string
 ): Promise<Uint8Array<ArrayBuffer>> {
@@ -573,54 +614,105 @@ async function unwrapRawDek(
 
 /**
  * Initializes a v2 Envelope-Encrypted Password Vault:
- * generates a random 256-bit DEK, wraps it under BOTH the user's Master Passphrase
- * and their Split-Custody Recovery Question + Server Pepper, and returns a non-extractable runtime DEK.
+ * generates a random 256-bit DEK and wraps it under the user's Master Passphrase PLUS
+ * whichever independent recovery option(s) the user enabled:
+ * - Personal Recovery Question (split-custody: answer + server pepper)
+ * - Microsoft Authenticator (server-gated TOTP wrap key)
+ * When both are enabled, EITHER option can independently reset the Master Passphrase.
  */
 export async function initializeVaultV2(params: {
   passphrase: string;
-  recoveryQuestion: string;
-  recoveryAnswer: string;
-  recoveryPepper: string;
+  enableQuestion?: boolean;
+  recoveryQuestion?: string;
+  recoveryAnswer?: string;
+  recoveryPepper?: string;
+  enableTotp?: boolean;
+  totpWrapKey?: string;
   userId: string;
   vaultId: string;
   iterations?: number;
 }): Promise<{ key: CryptoKey; setup: SerializedVaultSetupV2 }> {
   assertValidUuid(params.vaultId, 'vaultId');
-  const question = params.recoveryQuestion.trim();
-  if (question.length < 5 || question.length > 160) {
-    throw new Error('Recovery question must be between 5 and 160 characters');
+  const enableQuestion =
+    params.enableQuestion ??
+    Boolean(params.recoveryQuestion && params.recoveryAnswer && params.recoveryPepper);
+  const enableTotp = Boolean(params.enableTotp);
+
+  if (!enableQuestion && !enableTotp) {
+    throw new Error(
+      'Enable at least one recovery method (Recovery Question or Microsoft Authenticator)'
+    );
+  }
+
+  let question = '';
+  if (enableQuestion) {
+    question = (params.recoveryQuestion ?? '').trim();
+    if (question.length < 5 || question.length > 160) {
+      throw new Error('Recovery question must be between 5 and 160 characters');
+    }
+    if (!params.recoveryAnswer || !params.recoveryPepper) {
+      throw new Error('Recovery answer and server pepper are required for Recovery Question setup');
+    }
+  }
+  if (enableTotp && !params.totpWrapKey) {
+    throw new Error('Server authenticator wrap key is required for Microsoft Authenticator setup');
   }
 
   const iterations = params.iterations ?? DEFAULT_KDF_ITERATIONS;
   const masterSalt = randomBytes(16);
-  const recoverySalt = randomBytes(16);
   const rawDek = randomBytes(32);
 
   let clientWrapSecret: Uint8Array<ArrayBuffer> | null = null;
   try {
     const masterKek = await deriveVaultKey(params.passphrase, masterSalt, iterations);
-    const recMaterial = await deriveRecoveryMaterial(
-      params.recoveryAnswer,
-      recoverySalt,
-      iterations
-    );
-    clientWrapSecret = recMaterial.clientWrapSecret;
-
-    const recoveryKek = await deriveRecoveryKek(
-      clientWrapSecret,
-      params.recoveryPepper,
-      params.userId,
-      params.vaultId
-    );
-
     const masterEnv = await wrapRawDek(masterKek, rawDek, 'master', params.userId, params.vaultId);
-    const recoveryEnv = await wrapRawDek(
-      recoveryKek,
-      rawDek,
-      'recovery',
-      params.userId,
-      params.vaultId
-    );
+
+    let questionFields: Partial<SerializedVaultSetupV2> = {};
+    if (enableQuestion) {
+      const recoverySalt = randomBytes(16);
+      const recMaterial = await deriveRecoveryMaterial(
+        params.recoveryAnswer!,
+        recoverySalt,
+        iterations
+      );
+      clientWrapSecret = recMaterial.clientWrapSecret;
+
+      const recoveryKek = await deriveRecoveryKek(
+        clientWrapSecret,
+        params.recoveryPepper!,
+        params.userId,
+        params.vaultId
+      );
+      const recoveryEnv = await wrapRawDek(
+        recoveryKek,
+        rawDek,
+        'recovery',
+        params.userId,
+        params.vaultId
+      );
+      questionFields = {
+        recoveryQuestion: question,
+        recoverySalt: bytesToBase64(recoverySalt),
+        recoveryIterations: iterations,
+        proofHash: recMaterial.proofHash,
+        recoveryWrappedDek: recoveryEnv.wrapped,
+        recoveryWrappedDekIv: recoveryEnv.iv,
+      };
+    }
+
+    let totpFields: Partial<SerializedVaultSetupV2> = {};
+    if (enableTotp && params.totpWrapKey) {
+      const totpKek = await deriveTotpRecoveryKek(
+        params.totpWrapKey,
+        params.userId,
+        params.vaultId
+      );
+      const totpEnv = await wrapRawDek(totpKek, rawDek, 'totp', params.userId, params.vaultId);
+      totpFields = {
+        totpWrappedDek: totpEnv.wrapped,
+        totpWrappedDekIv: totpEnv.iv,
+      };
+    }
 
     const dek = await importNonExtractableDek(rawDek);
     const verifier = await createVerifierV2(dek, params.userId, params.vaultId);
@@ -637,12 +729,9 @@ export async function initializeVaultV2(params: {
         masterWrappedDek: masterEnv.wrapped,
         masterWrappedDekIv: masterEnv.iv,
         dekProof,
-        recoveryQuestion: question,
-        recoverySalt: bytesToBase64(recoverySalt),
-        recoveryIterations: iterations,
-        proofHash: recMaterial.proofHash,
-        recoveryWrappedDek: recoveryEnv.wrapped,
-        recoveryWrappedDekIv: recoveryEnv.iv,
+        enableQuestion,
+        ...questionFields,
+        ...totpFields,
         version: VAULT_CRYPTO_VERSION_V2,
       },
     };
@@ -819,15 +908,83 @@ export async function recoverAndRewrapVaultV2(params: {
 }
 
 /**
- * Re-wraps the existing v2 Vault DEK under a new Recovery Question / Answer + fresh server Pepper
- * (requires the user's current Master Passphrase so runtime DEK remains non-extractable).
+ * Non-Destructive Master Passphrase Reset via standalone Microsoft Authenticator (v2):
+ * Unwraps the exact existing Vault DEK using the server-gated `totpWrapKey` released ONLY
+ * after verifying the user's live 6-digit Microsoft Authenticator TOTP code + Google re-auth,
+ * then wraps that exact DEK under the user's NEW Master Passphrase — keeping all saved passwords intact!
+ */
+export async function recoverWithTotpAndRewrapVaultV2(params: {
+  totpWrapKey: string;
+  totpWrappedDek: string;
+  totpWrappedDekIv: string;
+  newPassphrase: string;
+  userId: string;
+  vaultId: string;
+  iterations?: number;
+}): Promise<{ key: CryptoKey; masterEnvelope: MasterEnvelopeRotationV2 }> {
+  assertValidUuid(params.vaultId, 'vaultId');
+  const iterations = params.iterations ?? DEFAULT_KDF_ITERATIONS;
+  const newMasterSalt = randomBytes(16);
+
+  let rawDek: Uint8Array<ArrayBuffer> | null = null;
+  try {
+    const totpKek = await deriveTotpRecoveryKek(
+      params.totpWrapKey,
+      params.userId,
+      params.vaultId
+    );
+    rawDek = await unwrapRawDek(
+      totpKek,
+      params.totpWrappedDek,
+      params.totpWrappedDekIv,
+      'totp',
+      params.userId,
+      params.vaultId
+    );
+
+    const newMasterKek = await deriveVaultKey(params.newPassphrase, newMasterSalt, iterations);
+    const newMasterEnv = await wrapRawDek(
+      newMasterKek,
+      rawDek,
+      'master',
+      params.userId,
+      params.vaultId
+    );
+    const dek = await importNonExtractableDek(rawDek);
+    const verifier = await createVerifierV2(dek, params.userId, params.vaultId);
+    const dekProof = await computeDekProof(rawDek, params.userId, params.vaultId);
+
+    return {
+      key: dek,
+      masterEnvelope: {
+        kdfSalt: bytesToBase64(newMasterSalt),
+        kdfIterations: iterations,
+        verifierIv: verifier.verifierIv,
+        verifierCiphertext: verifier.verifierCiphertext,
+        masterWrappedDek: newMasterEnv.wrapped,
+        masterWrappedDekIv: newMasterEnv.iv,
+        dekProof,
+      },
+    };
+  } finally {
+    rawDek?.fill(0);
+  }
+}
+
+/**
+ * Re-wraps the existing v2 Vault DEK under the chosen independent recovery option(s):
+ * Personal Recovery Question, Microsoft Authenticator, or both.
+ * Requires the user's current Master Passphrase so runtime DEK remains non-extractable.
  */
 export async function rewrapRecoveryEnvelopeV2(params: {
   currentPassphrase: string;
   config: SerializedVaultConfig;
-  newRecoveryQuestion: string;
-  newRecoveryAnswer: string;
-  newRecoveryPepper: string;
+  enableQuestion?: boolean;
+  newRecoveryQuestion?: string;
+  newRecoveryAnswer?: string;
+  newRecoveryPepper?: string;
+  enableTotp?: boolean;
+  newTotpWrapKey?: string;
   userId: string;
   iterations?: number;
 }): Promise<RecoveryEnvelopeUpdateV2> {
@@ -839,14 +996,34 @@ export async function rewrapRecoveryEnvelopeV2(params: {
     throw new Error('Vault must be v2 to update recovery settings');
   }
   assertValidUuid(params.config.vaultId, 'vaultId');
-  const question = params.newRecoveryQuestion.trim();
-  if (question.length < 5 || question.length > 160) {
-    throw new Error('Recovery question must be between 5 and 160 characters');
+
+  const enableQuestion =
+    params.enableQuestion ??
+    Boolean(params.newRecoveryQuestion && params.newRecoveryAnswer && params.newRecoveryPepper);
+  const enableTotp = Boolean(params.enableTotp);
+
+  if (!enableQuestion && !enableTotp) {
+    throw new Error(
+      'Enable at least one recovery method (Recovery Question or Microsoft Authenticator)'
+    );
+  }
+
+  let question = '';
+  if (enableQuestion) {
+    question = (params.newRecoveryQuestion ?? '').trim();
+    if (question.length < 5 || question.length > 160) {
+      throw new Error('Recovery question must be between 5 and 160 characters');
+    }
+    if (!params.newRecoveryAnswer || !params.newRecoveryPepper) {
+      throw new Error('Recovery answer and server pepper are required');
+    }
+  }
+  if (enableTotp && !params.newTotpWrapKey) {
+    throw new Error('Server authenticator wrap key is required');
   }
 
   const iterations = params.iterations ?? DEFAULT_KDF_ITERATIONS;
   const masterSalt = base64ToBytes(params.config.kdfSalt);
-  const recoverySalt = randomBytes(16);
 
   let rawDek: Uint8Array<ArrayBuffer> | null = null;
   let clientWrapSecret: Uint8Array<ArrayBuffer> | null = null;
@@ -869,36 +1046,66 @@ export async function rewrapRecoveryEnvelopeV2(params: {
       throw new Error('Incorrect current master passphrase');
     }
 
-    const recMaterial = await deriveRecoveryMaterial(
-      params.newRecoveryAnswer,
-      recoverySalt,
-      iterations
-    );
-    clientWrapSecret = recMaterial.clientWrapSecret;
+    let questionFields: Partial<RecoveryEnvelopeUpdateV2> = {};
+    if (enableQuestion) {
+      const recoverySalt = randomBytes(16);
+      const recMaterial = await deriveRecoveryMaterial(
+        params.newRecoveryAnswer!,
+        recoverySalt,
+        iterations
+      );
+      clientWrapSecret = recMaterial.clientWrapSecret;
 
-    const recoveryKek = await deriveRecoveryKek(
-      clientWrapSecret,
-      params.newRecoveryPepper,
-      params.userId,
-      params.config.vaultId
-    );
-    const recoveryEnv = await wrapRawDek(
-      recoveryKek,
-      rawDek,
-      'recovery',
-      params.userId,
-      params.config.vaultId
-    );
+      const recoveryKek = await deriveRecoveryKek(
+        clientWrapSecret,
+        params.newRecoveryPepper!,
+        params.userId,
+        params.config.vaultId
+      );
+      const recoveryEnv = await wrapRawDek(
+        recoveryKek,
+        rawDek,
+        'recovery',
+        params.userId,
+        params.config.vaultId
+      );
+      questionFields = {
+        recoveryQuestion: question,
+        recoverySalt: bytesToBase64(recoverySalt),
+        recoveryIterations: iterations,
+        proofHash: recMaterial.proofHash,
+        recoveryWrappedDek: recoveryEnv.wrapped,
+        recoveryWrappedDekIv: recoveryEnv.iv,
+      };
+    }
+
+    let totpFields: Partial<RecoveryEnvelopeUpdateV2> = {};
+    if (enableTotp && params.newTotpWrapKey) {
+      const totpKek = await deriveTotpRecoveryKek(
+        params.newTotpWrapKey,
+        params.userId,
+        params.config.vaultId
+      );
+      const totpEnv = await wrapRawDek(
+        totpKek,
+        rawDek,
+        'totp',
+        params.userId,
+        params.config.vaultId
+      );
+      totpFields = {
+        totpWrappedDek: totpEnv.wrapped,
+        totpWrappedDekIv: totpEnv.iv,
+      };
+    }
+
     const dekProof = await computeDekProof(rawDek, params.userId, params.config.vaultId);
 
     return {
       dekProof,
-      recoveryQuestion: question,
-      recoverySalt: bytesToBase64(recoverySalt),
-      recoveryIterations: iterations,
-      proofHash: recMaterial.proofHash,
-      recoveryWrappedDek: recoveryEnv.wrapped,
-      recoveryWrappedDekIv: recoveryEnv.iv,
+      enableQuestion,
+      ...questionFields,
+      ...totpFields,
     };
   } finally {
     rawDek?.fill(0);

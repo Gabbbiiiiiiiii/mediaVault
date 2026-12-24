@@ -47,6 +47,7 @@ import {
   encryptServerSecret,
   generateRecoveryPepper,
   generateTotpSecret,
+  generateTotpWrapKey,
 } from './vault-recovery-server';
 
 const MAX_RESET_BODY_BYTES = 512;
@@ -68,6 +69,9 @@ export interface PublicVaultConfig {
   masterWrappedDek: string | null;
   masterWrappedDekIv: string | null;
   recoverable: boolean;
+  questionRecoveryAvailable: boolean;
+  totpRecoveryAvailable: boolean;
+  totpNeedsSync: boolean;
   recoveryQuestion: string | null;
   totpEnabled: boolean;
   version: number;
@@ -76,6 +80,9 @@ export interface PublicVaultConfig {
 export interface PublicRecoveryMeta {
   configured: boolean;
   recoverable: boolean;
+  questionRecoveryAvailable: boolean;
+  totpRecoveryAvailable: boolean;
+  totpNeedsSync: boolean;
   vaultId: string | null;
   recoveryQuestion: string | null;
   recoverySalt: string | null;
@@ -100,20 +107,45 @@ export interface PasswordHandlerDeps {
   nowMs?: () => number;
 }
 
-/**
- * Strips all server-gated recovery secrets (`dekCommitmentMac`, `recoveryProofMac`,
- * `recoveryPepperEnc`, `recoveryWrappedDek`, `totpSecretEnc`, `totpLastUsedStep`) from normal responses.
- */
-function serializeConfig(row: PasswordVaultConfig): PublicVaultConfig {
-  const recoverable =
+function computeRecoveryCapabilities(row: PasswordVaultConfig) {
+  const questionRecoveryAvailable =
     row.version >= 2 &&
     Boolean(
       row.recoveryQuestion &&
         row.recoverySalt &&
-        row.recoveryWrappedDek &&
+        row.recoveryIterations &&
+        row.recoveryProofMac &&
         row.recoveryPepperEnc &&
+        row.recoveryWrappedDek &&
+        row.recoveryWrappedDekIv &&
         row.dekCommitmentMac
     );
+  const totpRecoveryAvailable =
+    row.version >= 2 &&
+    Boolean(
+      row.totpEnabled &&
+        row.totpSecretEnc &&
+        row.totpWrapKeyEnc &&
+        row.totpWrappedDek &&
+        row.totpWrappedDekIv &&
+        row.dekCommitmentMac
+    );
+  const totpNeedsSync = Boolean(row.totpEnabled && !totpRecoveryAvailable);
+  return {
+    questionRecoveryAvailable,
+    totpRecoveryAvailable,
+    totpNeedsSync,
+    recoverable: questionRecoveryAvailable || totpRecoveryAvailable,
+  };
+}
+
+/**
+ * Strips all server-gated recovery secrets (`dekCommitmentMac`, `recoveryProofMac`,
+ * `recoveryPepperEnc`, `recoveryWrappedDek`, `totpSecretEnc`, `totpLastUsedStep`,
+ * `totpWrapKeyEnc`, `totpWrappedDek`) from normal responses.
+ */
+function serializeConfig(row: PasswordVaultConfig): PublicVaultConfig {
+  const caps = computeRecoveryCapabilities(row);
 
   return {
     vaultId: row.vaultId,
@@ -123,8 +155,11 @@ function serializeConfig(row: PasswordVaultConfig): PublicVaultConfig {
     verifierCiphertext: row.verifierCiphertext,
     masterWrappedDek: row.masterWrappedDek ?? null,
     masterWrappedDekIv: row.masterWrappedDekIv ?? null,
-    recoverable,
-    recoveryQuestion: recoverable ? row.recoveryQuestion ?? null : null,
+    recoverable: caps.recoverable,
+    questionRecoveryAvailable: caps.questionRecoveryAvailable,
+    totpRecoveryAvailable: caps.totpRecoveryAvailable,
+    totpNeedsSync: caps.totpNeedsSync,
+    recoveryQuestion: caps.questionRecoveryAvailable ? (row.recoveryQuestion ?? null) : null,
     totpEnabled: Boolean(row.totpEnabled),
     version: row.version,
   };
@@ -441,8 +476,10 @@ export async function handleInitPasswordSetup(
     const enrollmentId = crypto.randomUUID();
     const totp = generateTotpSecret();
     const pepper = generateRecoveryPepper();
+    const totpWrap = generateTotpWrapKey();
     let totpSecretEnc: string;
     let recoveryPepperEnc: string;
+    let totpWrapKeyEnc: string;
     try {
       totpSecretEnc = encryptServerSecret(totp.rawBytes, {
         userId: gate.user.uid,
@@ -454,9 +491,15 @@ export async function handleInitPasswordSetup(
         vaultId,
         purpose: 'pepper',
       });
+      totpWrapKeyEnc = encryptServerSecret(totpWrap.rawBytes, {
+        userId: gate.user.uid,
+        vaultId,
+        purpose: 'totp-wrap',
+      });
     } finally {
       totp.rawBytes.fill(0);
       pepper.rawBytes.fill(0);
+      totpWrap.rawBytes.fill(0);
     }
 
     await repo.upsertPendingSetup(gate.user.uid, {
@@ -465,6 +508,7 @@ export async function handleInitPasswordSetup(
       mode: parsed.data.mode,
       totpSecretEnc,
       recoveryPepperEnc,
+      totpWrapKeyEnc,
       expiresAt: new Date(nowMs + PENDING_SETUP_TTL_MS),
       now: new Date(nowMs),
     });
@@ -474,6 +518,7 @@ export async function handleInitPasswordSetup(
       enrollmentId,
       vaultId,
       recoveryPepper: pepper.base64,
+      totpWrapKey: totpWrap.base64,
       totpSecretBase32: totp.base32,
       otpauthUri,
       expiresInSeconds: Math.floor(PENDING_SETUP_TTL_MS / 1000),
@@ -508,10 +553,13 @@ export async function handleSetupPasswordVault(
     }
 
     const nowMs = overrides?.nowMs?.() ?? Date.now();
-    const recoveryProofMac = computeRecoveryProofMac(parsed.data.proofHash, {
-      userId: gate.user.uid,
-      vaultId: parsed.data.vaultId,
-    });
+    const recoveryProofMac =
+      parsed.data.enableQuestion && parsed.data.proofHash
+        ? computeRecoveryProofMac(parsed.data.proofHash, {
+            userId: gate.user.uid,
+            vaultId: parsed.data.vaultId,
+          })
+        : null;
     const dekCommitmentMac = computeDekCommitmentMac(parsed.data.dekProof, {
       userId: gate.user.uid,
       vaultId: parsed.data.vaultId,
@@ -530,14 +578,17 @@ export async function handleSetupPasswordVault(
         masterWrappedDek: parsed.data.masterWrappedDek,
         masterWrappedDekIv: parsed.data.masterWrappedDekIv,
         dekCommitmentMac,
-        recoveryQuestion: parsed.data.recoveryQuestion,
-        recoverySalt: parsed.data.recoverySalt,
-        recoveryIterations: parsed.data.recoveryIterations,
+        enableQuestion: parsed.data.enableQuestion,
+        recoveryQuestion: parsed.data.recoveryQuestion ?? null,
+        recoverySalt: parsed.data.recoverySalt ?? null,
+        recoveryIterations: parsed.data.recoveryIterations ?? null,
         recoveryProofMac,
-        recoveryWrappedDek: parsed.data.recoveryWrappedDek,
-        recoveryWrappedDekIv: parsed.data.recoveryWrappedDekIv,
+        recoveryWrappedDek: parsed.data.recoveryWrappedDek ?? null,
+        recoveryWrappedDekIv: parsed.data.recoveryWrappedDekIv ?? null,
         enableTotp: parsed.data.enableTotp,
         totpCode: parsed.data.totpCode,
+        totpWrappedDek: parsed.data.totpWrappedDek ?? null,
+        totpWrappedDekIv: parsed.data.totpWrappedDekIv ?? null,
         version: 2,
       },
       new Date(nowMs)
@@ -573,6 +624,9 @@ export async function handleGetRecoveryMeta(
       const empty: PublicRecoveryMeta = {
         configured: false,
         recoverable: false,
+        questionRecoveryAvailable: false,
+        totpRecoveryAvailable: false,
+        totpNeedsSync: false,
         vaultId: null,
         recoveryQuestion: null,
         recoverySalt: null,
@@ -582,27 +636,19 @@ export async function handleGetRecoveryMeta(
       return privateJson(empty);
     }
 
-    const recoverable =
-      config.version >= 2 &&
-      Boolean(
-        config.recoveryQuestion &&
-          config.recoverySalt &&
-          config.recoveryIterations &&
-          config.recoveryProofMac &&
-          config.recoveryPepperEnc &&
-          config.recoveryWrappedDek &&
-          config.recoveryWrappedDekIv &&
-          config.dekCommitmentMac
-      );
+    const caps = computeRecoveryCapabilities(config);
 
     const payload: PublicRecoveryMeta = {
       configured: true,
-      recoverable,
+      recoverable: caps.recoverable,
+      questionRecoveryAvailable: caps.questionRecoveryAvailable,
+      totpRecoveryAvailable: caps.totpRecoveryAvailable,
+      totpNeedsSync: caps.totpNeedsSync,
       vaultId: config.vaultId,
-      recoveryQuestion: recoverable ? config.recoveryQuestion ?? null : null,
-      recoverySalt: recoverable ? config.recoverySalt ?? null : null,
-      recoveryIterations: recoverable ? config.recoveryIterations ?? null : null,
-      totpEnabled: recoverable && Boolean(config.totpEnabled),
+      recoveryQuestion: caps.questionRecoveryAvailable ? (config.recoveryQuestion ?? null) : null,
+      recoverySalt: caps.questionRecoveryAvailable ? (config.recoverySalt ?? null) : null,
+      recoveryIterations: caps.questionRecoveryAvailable ? (config.recoveryIterations ?? null) : null,
+      totpEnabled: Boolean(config.totpEnabled),
     };
     return privateJson(payload);
   } catch (err) {
@@ -666,12 +712,22 @@ export async function handleRecoveryChallenge(
     }
 
     const repo = overrides?.repo ?? createPasswordRepo();
-    const result = await repo.executeRecoveryChallenge(gate.user.uid, {
-      proofHash: parsed.data.proofHash,
-      totpCode: parsed.data.totpCode,
-      now: new Date(nowMs),
-      grantExpiresAt: new Date(nowMs + RECOVERY_GRANT_TTL_MS),
-    });
+    const result = await repo.executeRecoveryChallenge(
+      gate.user.uid,
+      parsed.data.method === 'totp'
+        ? {
+            method: 'totp',
+            totpCode: parsed.data.totpCode!,
+            now: new Date(nowMs),
+            grantExpiresAt: new Date(nowMs + RECOVERY_GRANT_TTL_MS),
+          }
+        : {
+            method: 'question',
+            proofHash: parsed.data.proofHash!,
+            now: new Date(nowMs),
+            grantExpiresAt: new Date(nowMs + RECOVERY_GRANT_TTL_MS),
+          }
+    );
 
     return privateJson({
       ...result,
@@ -774,25 +830,30 @@ export async function handleUpdateRecoverySettings(
       );
     }
 
-    const recoveryProofMac = computeRecoveryProofMac(parsed.data.proofHash, {
-      userId: gate.user.uid,
-      vaultId: parsed.data.vaultId,
-    });
+    const recoveryProofMac =
+      parsed.data.enableQuestion && parsed.data.proofHash
+        ? computeRecoveryProofMac(parsed.data.proofHash, {
+            userId: gate.user.uid,
+            vaultId: parsed.data.vaultId,
+          })
+        : null;
 
     const repo = overrides?.repo ?? createPasswordRepo();
     const updated = await repo.updateRecoverySettings(gate.user.uid, {
       enrollmentId: parsed.data.enrollmentId,
       vaultId: parsed.data.vaultId,
       dekProof: parsed.data.dekProof,
-      currentTotpCode: parsed.data.currentTotpCode,
-      recoveryQuestion: parsed.data.recoveryQuestion,
-      recoverySalt: parsed.data.recoverySalt,
-      recoveryIterations: parsed.data.recoveryIterations,
+      enableQuestion: parsed.data.enableQuestion,
+      recoveryQuestion: parsed.data.recoveryQuestion ?? null,
+      recoverySalt: parsed.data.recoverySalt ?? null,
+      recoveryIterations: parsed.data.recoveryIterations ?? null,
       recoveryProofMac,
-      recoveryWrappedDek: parsed.data.recoveryWrappedDek,
-      recoveryWrappedDekIv: parsed.data.recoveryWrappedDekIv,
+      recoveryWrappedDek: parsed.data.recoveryWrappedDek ?? null,
+      recoveryWrappedDekIv: parsed.data.recoveryWrappedDekIv ?? null,
       enableTotp: parsed.data.enableTotp,
       totpCode: parsed.data.totpCode,
+      totpWrappedDek: parsed.data.totpWrappedDek ?? null,
+      totpWrappedDekIv: parsed.data.totpWrappedDekIv ?? null,
       now: new Date(nowMs),
     });
 
@@ -837,10 +898,13 @@ export async function handleUpgradeVaultV1ToV2(
       );
     }
 
-    const recoveryProofMac = computeRecoveryProofMac(parsed.data.proofHash, {
-      userId: gate.user.uid,
-      vaultId: parsed.data.vaultId,
-    });
+    const recoveryProofMac =
+      parsed.data.enableQuestion && parsed.data.proofHash
+        ? computeRecoveryProofMac(parsed.data.proofHash, {
+            userId: gate.user.uid,
+            vaultId: parsed.data.vaultId,
+          })
+        : null;
     const dekCommitmentMac = computeDekCommitmentMac(parsed.data.dekProof, {
       userId: gate.user.uid,
       vaultId: parsed.data.vaultId,
@@ -859,14 +923,17 @@ export async function handleUpgradeVaultV1ToV2(
         masterWrappedDek: parsed.data.masterWrappedDek,
         masterWrappedDekIv: parsed.data.masterWrappedDekIv,
         dekCommitmentMac,
-        recoveryQuestion: parsed.data.recoveryQuestion,
-        recoverySalt: parsed.data.recoverySalt,
-        recoveryIterations: parsed.data.recoveryIterations,
+        enableQuestion: parsed.data.enableQuestion,
+        recoveryQuestion: parsed.data.recoveryQuestion ?? null,
+        recoverySalt: parsed.data.recoverySalt ?? null,
+        recoveryIterations: parsed.data.recoveryIterations ?? null,
         recoveryProofMac,
-        recoveryWrappedDek: parsed.data.recoveryWrappedDek,
-        recoveryWrappedDekIv: parsed.data.recoveryWrappedDekIv,
+        recoveryWrappedDek: parsed.data.recoveryWrappedDek ?? null,
+        recoveryWrappedDekIv: parsed.data.recoveryWrappedDekIv ?? null,
         enableTotp: parsed.data.enableTotp,
         totpCode: parsed.data.totpCode,
+        totpWrappedDek: parsed.data.totpWrappedDek ?? null,
+        totpWrappedDekIv: parsed.data.totpWrappedDekIv ?? null,
         version: 2,
       },
       parsed.data.entries,

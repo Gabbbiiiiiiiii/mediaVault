@@ -66,22 +66,22 @@ export class InvalidTotpSetupError extends Error {
 }
 
 export class InvalidRecoveryVerificationError extends Error {
-  readonly totpRequired: boolean;
+  readonly method: 'question' | 'totp';
 
-  constructor(totpRequired: boolean) {
+  constructor(method: 'question' | 'totp') {
     super(
-      totpRequired
-        ? 'Verification failed. Check your recovery answer and 6-digit Microsoft Authenticator code.'
-        : 'Verification failed. Check your recovery answer and try again.'
+      method === 'totp'
+        ? 'The 6-digit Microsoft Authenticator code did not match or was already used.'
+        : 'Incorrect recovery answer. Please check your answer and try again.'
     );
     this.name = 'InvalidRecoveryVerificationError';
-    this.totpRequired = totpRequired;
+    this.method = method;
   }
 }
 
 export class InvalidVaultProofError extends Error {
   constructor(
-    message = 'Could not verify vault ownership proof. Confirm your current Master Passphrase and authenticator code.'
+    message = 'Could not verify vault ownership proof. Confirm your current Master Passphrase.'
   ) {
     super(message);
     this.name = 'InvalidVaultProofError';
@@ -128,31 +128,51 @@ export interface PasswordVaultSetupInputV2 {
   masterWrappedDek: string;
   masterWrappedDekIv: string;
   dekCommitmentMac: string;
-  recoveryQuestion: string;
-  recoverySalt: string;
-  recoveryIterations: number;
-  recoveryProofMac: string;
-  recoveryWrappedDek: string;
-  recoveryWrappedDekIv: string;
+  enableQuestion: boolean;
+  recoveryQuestion?: string | null;
+  recoverySalt?: string | null;
+  recoveryIterations?: number | null;
+  recoveryProofMac?: string | null;
+  recoveryWrappedDek?: string | null;
+  recoveryWrappedDekIv?: string | null;
   enableTotp: boolean;
   totpCode?: string;
+  totpWrappedDek?: string | null;
+  totpWrappedDekIv?: string | null;
   version: 2;
 }
 
-export interface RecoveryChallengeInput {
-  proofHash: string;
-  totpCode?: string;
-  now: Date;
-  grantExpiresAt: Date;
-}
+export type RecoveryChallengeInput =
+  | {
+      method: 'question';
+      proofHash: string;
+      now: Date;
+      grantExpiresAt: Date;
+    }
+  | {
+      method: 'totp';
+      totpCode: string;
+      now: Date;
+      grantExpiresAt: Date;
+    };
 
-export interface RecoveryChallengeOutput {
-  grantId: string;
-  vaultId: string;
-  recoveryPepper: string;
-  recoveryWrappedDek: string;
-  recoveryWrappedDekIv: string;
-}
+export type RecoveryChallengeOutput =
+  | {
+      method: 'question';
+      grantId: string;
+      vaultId: string;
+      recoveryPepper: string;
+      recoveryWrappedDek: string;
+      recoveryWrappedDekIv: string;
+    }
+  | {
+      method: 'totp';
+      grantId: string;
+      vaultId: string;
+      totpWrapKey: string;
+      totpWrappedDek: string;
+      totpWrappedDekIv: string;
+    };
 
 export interface MasterEnvelopeUpdateInput {
   kdfSalt: string;
@@ -169,15 +189,17 @@ export interface RecoverySettingsUpdateInput {
   enrollmentId: string;
   vaultId: string;
   dekProof: string;
-  currentTotpCode?: string;
-  recoveryQuestion: string;
-  recoverySalt: string;
-  recoveryIterations: number;
-  recoveryProofMac: string;
-  recoveryWrappedDek: string;
-  recoveryWrappedDekIv: string;
+  enableQuestion: boolean;
+  recoveryQuestion?: string | null;
+  recoverySalt?: string | null;
+  recoveryIterations?: number | null;
+  recoveryProofMac?: string | null;
+  recoveryWrappedDek?: string | null;
+  recoveryWrappedDekIv?: string | null;
   enableTotp: boolean;
   totpCode?: string;
+  totpWrappedDek?: string | null;
+  totpWrappedDekIv?: string | null;
   now: Date;
 }
 
@@ -224,6 +246,7 @@ export interface PasswordRepository {
       mode: SetupMode;
       totpSecretEnc: string;
       recoveryPepperEnc: string;
+      totpWrapKeyEnc: string;
       expiresAt: Date;
       now: Date;
     }
@@ -401,6 +424,7 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
           mode: input.mode,
           totpSecretEnc: input.totpSecretEnc,
           recoveryPepperEnc: input.recoveryPepperEnc,
+          totpWrapKeyEnc: input.totpWrapKeyEnc,
           expiresAt: input.expiresAt,
           createdAt: input.now,
         })
@@ -412,6 +436,7 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
             mode: input.mode,
             totpSecretEnc: input.totpSecretEnc,
             recoveryPepperEnc: input.recoveryPepperEnc,
+            totpWrapKeyEnc: input.totpWrapKeyEnc,
             expiresAt: input.expiresAt,
             createdAt: input.now,
           },
@@ -434,9 +459,11 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
           mode: string;
           totp_secret_enc: string;
           recovery_pepper_enc: string;
+          totp_wrap_key_enc: string | null;
           expires_at: Date | string;
         }>(
-          sql`SELECT enrollment_id, vault_id, mode, totp_secret_enc, recovery_pepper_enc, expires_at
+          sql`SELECT enrollment_id, vault_id, mode, totp_secret_enc, recovery_pepper_enc,
+                     totp_wrap_key_enc, expires_at
               FROM password_vault_pending_setups
               WHERE user_id = ${userId}
               FOR UPDATE`
@@ -454,13 +481,22 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
 
         let totpSecretEnc: string | null = null;
         let totpLastUsedStep: number | null = null;
+        let totpWrapKeyEnc: string | null = null;
+        let totpWrappedDek: string | null = null;
+        let totpWrappedDekIv: string | null = null;
         if (input.enableTotp) {
+          if (!pending.totp_wrap_key_enc || !input.totpWrappedDek || !input.totpWrappedDekIv) {
+            throw new PendingSetupExpiredError();
+          }
           totpLastUsedStep = verifyPendingTotp(pending.totp_secret_enc, input.totpCode, {
             userId,
             vaultId: input.vaultId,
             nowMs: now.getTime(),
           });
           totpSecretEnc = pending.totp_secret_enc;
+          totpWrapKeyEnc = pending.totp_wrap_key_enc;
+          totpWrappedDek = input.totpWrappedDek;
+          totpWrappedDekIv = input.totpWrappedDekIv;
         }
 
         const [inserted] = await tx
@@ -475,16 +511,19 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
             masterWrappedDek: input.masterWrappedDek,
             masterWrappedDekIv: input.masterWrappedDekIv,
             dekCommitmentMac: input.dekCommitmentMac,
-            recoveryQuestion: input.recoveryQuestion,
-            recoverySalt: input.recoverySalt,
-            recoveryIterations: input.recoveryIterations,
-            recoveryProofMac: input.recoveryProofMac,
-            recoveryPepperEnc: pending.recovery_pepper_enc,
-            recoveryWrappedDek: input.recoveryWrappedDek,
-            recoveryWrappedDekIv: input.recoveryWrappedDekIv,
+            recoveryQuestion: input.enableQuestion ? (input.recoveryQuestion ?? null) : null,
+            recoverySalt: input.enableQuestion ? (input.recoverySalt ?? null) : null,
+            recoveryIterations: input.enableQuestion ? (input.recoveryIterations ?? null) : null,
+            recoveryProofMac: input.enableQuestion ? (input.recoveryProofMac ?? null) : null,
+            recoveryPepperEnc: input.enableQuestion ? pending.recovery_pepper_enc : null,
+            recoveryWrappedDek: input.enableQuestion ? (input.recoveryWrappedDek ?? null) : null,
+            recoveryWrappedDekIv: input.enableQuestion ? (input.recoveryWrappedDekIv ?? null) : null,
             totpEnabled: input.enableTotp,
             totpSecretEnc,
             totpLastUsedStep,
+            totpWrapKeyEnc,
+            totpWrappedDek,
+            totpWrappedDekIv,
             version: 2,
             createdAt: now,
             updatedAt: now,
@@ -511,8 +550,8 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
 
     async executeRecoveryChallenge(userId, input) {
       return db.transaction(async (tx) => {
-        // Lock the authoritative vault config row FOR UPDATE so concurrent TOTP enabling or
-        // recovery question rotation can NEVER be raced or bypassed.
+        // Lock the authoritative vault config row FOR UPDATE so concurrent recovery settings
+        // changes or TOTP replay attempts can NEVER race.
         const lock = await tx.execute<{
           user_id: string;
           vault_id: string;
@@ -524,10 +563,14 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
           totp_enabled: boolean;
           totp_secret_enc: string | null;
           totp_last_used_step: string | number | null;
+          totp_wrap_key_enc: string | null;
+          totp_wrapped_dek: string | null;
+          totp_wrapped_dek_iv: string | null;
         }>(
           sql`SELECT user_id, vault_id, version, recovery_proof_mac, recovery_pepper_enc,
                      recovery_wrapped_dek, recovery_wrapped_dek_iv, totp_enabled,
-                     totp_secret_enc, totp_last_used_step
+                     totp_secret_enc, totp_last_used_step, totp_wrap_key_enc,
+                     totp_wrapped_dek, totp_wrapped_dek_iv
               FROM password_vault_configs
               WHERE user_id = ${userId}
               FOR UPDATE`
@@ -536,63 +579,106 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
         if (!cfg) {
           throw new VaultNotConfiguredError();
         }
+        if (cfg.version < 2) {
+          throw new VaultNotRecoverableError();
+        }
+
+        if (input.method === 'question') {
+          if (
+            !cfg.recovery_proof_mac ||
+            !cfg.recovery_pepper_enc ||
+            !cfg.recovery_wrapped_dek ||
+            !cfg.recovery_wrapped_dek_iv
+          ) {
+            throw new VaultNotRecoverableError();
+          }
+
+          const proofOk = verifyRecoveryProofMac(input.proofHash, cfg.recovery_proof_mac, {
+            userId,
+            vaultId: cfg.vault_id,
+          });
+          if (!proofOk) {
+            throw new InvalidRecoveryVerificationError('question');
+          }
+
+          await tx
+            .delete(passwordVaultRecoveryGrants)
+            .where(eq(passwordVaultRecoveryGrants.userId, userId));
+
+          const [grant] = await tx
+            .insert(passwordVaultRecoveryGrants)
+            .values({
+              userId,
+              vaultId: cfg.vault_id,
+              expiresAt: input.grantExpiresAt,
+              createdAt: input.now,
+            })
+            .returning({ grantId: passwordVaultRecoveryGrants.grantId });
+
+          if (!grant) {
+            throw new Error('Failed to issue recovery grant');
+          }
+
+          const pepperBuf = decryptServerSecret(cfg.recovery_pepper_enc, {
+            userId,
+            vaultId: cfg.vault_id,
+            purpose: 'pepper',
+          });
+          let recoveryPepper: string;
+          try {
+            recoveryPepper = pepperBuf.toString('base64');
+          } finally {
+            pepperBuf.fill(0);
+          }
+
+          return {
+            method: 'question',
+            grantId: grant.grantId,
+            vaultId: cfg.vault_id,
+            recoveryPepper,
+            recoveryWrappedDek: cfg.recovery_wrapped_dek,
+            recoveryWrappedDekIv: cfg.recovery_wrapped_dek_iv,
+          };
+        }
+
+        // Independent Option 2: Standalone Microsoft Authenticator recovery
         if (
-          cfg.version < 2 ||
-          !cfg.recovery_proof_mac ||
-          !cfg.recovery_pepper_enc ||
-          !cfg.recovery_wrapped_dek ||
-          !cfg.recovery_wrapped_dek_iv
+          !cfg.totp_enabled ||
+          !cfg.totp_secret_enc ||
+          !cfg.totp_wrap_key_enc ||
+          !cfg.totp_wrapped_dek ||
+          !cfg.totp_wrapped_dek_iv
         ) {
           throw new VaultNotRecoverableError();
         }
 
-        let matchedTotpStep: number | null = null;
-        let totpOk = true;
-        if (cfg.totp_enabled) {
-          if (!cfg.totp_secret_enc || !input.totpCode) {
-            totpOk = false;
-          } else {
-            const secretBytes = decryptServerSecret(cfg.totp_secret_enc, {
-              userId,
-              vaultId: cfg.vault_id,
-              purpose: 'totp',
-            });
-            try {
-              const prevStep =
-                cfg.totp_last_used_step === null ? null : Number(cfg.totp_last_used_step);
-              const check = verifyTotpCode(
-                secretBytes,
-                input.totpCode,
-                prevStep,
-                input.now.getTime()
-              );
-              if (!check.valid) {
-                totpOk = false;
-              } else {
-                matchedTotpStep = check.matchedStep;
-              }
-            } finally {
-              secretBytes.fill(0);
-            }
-          }
-        }
-
-        // Always verify proof MAC regardless of TOTP outcome to avoid timing/factor oracle
-        const proofOk = verifyRecoveryProofMac(input.proofHash, cfg.recovery_proof_mac, {
+        const secretBytes = decryptServerSecret(cfg.totp_secret_enc, {
           userId,
           vaultId: cfg.vault_id,
+          purpose: 'totp',
         });
-
-        if (!totpOk || !proofOk) {
-          throw new InvalidRecoveryVerificationError(Boolean(cfg.totp_enabled));
+        let matchedStep: number;
+        try {
+          const prevStep =
+            cfg.totp_last_used_step === null ? null : Number(cfg.totp_last_used_step);
+          const check = verifyTotpCode(
+            secretBytes,
+            input.totpCode,
+            prevStep,
+            input.now.getTime()
+          );
+          if (!check.valid) {
+            throw new InvalidRecoveryVerificationError('totp');
+          }
+          matchedStep = check.matchedStep;
+        } finally {
+          secretBytes.fill(0);
         }
 
-        if (matchedTotpStep !== null) {
-          await tx
-            .update(passwordVaultConfigs)
-            .set({ totpLastUsedStep: matchedTotpStep })
-            .where(eq(passwordVaultConfigs.userId, userId));
-        }
+        await tx
+          .update(passwordVaultConfigs)
+          .set({ totpLastUsedStep: matchedStep })
+          .where(eq(passwordVaultConfigs.userId, userId));
 
         await tx
           .delete(passwordVaultRecoveryGrants)
@@ -612,24 +698,25 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
           throw new Error('Failed to issue recovery grant');
         }
 
-        const pepperBuf = decryptServerSecret(cfg.recovery_pepper_enc, {
+        const wrapKeyBuf = decryptServerSecret(cfg.totp_wrap_key_enc, {
           userId,
           vaultId: cfg.vault_id,
-          purpose: 'pepper',
+          purpose: 'totp-wrap',
         });
-        let recoveryPepper: string;
+        let totpWrapKey: string;
         try {
-          recoveryPepper = pepperBuf.toString('base64');
+          totpWrapKey = wrapKeyBuf.toString('base64');
         } finally {
-          pepperBuf.fill(0);
+          wrapKeyBuf.fill(0);
         }
 
         return {
+          method: 'totp',
           grantId: grant.grantId,
           vaultId: cfg.vault_id,
-          recoveryPepper,
-          recoveryWrappedDek: cfg.recovery_wrapped_dek,
-          recoveryWrappedDekIv: cfg.recovery_wrapped_dek_iv,
+          totpWrapKey,
+          totpWrappedDek: cfg.totp_wrapped_dek,
+          totpWrappedDekIv: cfg.totp_wrapped_dek_iv,
         };
       });
     },
@@ -730,12 +817,8 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
           vault_id: string;
           version: number;
           dek_commitment_mac: string | null;
-          totp_enabled: boolean;
-          totp_secret_enc: string | null;
-          totp_last_used_step: string | number | null;
         }>(
-          sql`SELECT user_id, vault_id, version, dek_commitment_mac,
-                     totp_enabled, totp_secret_enc, totp_last_used_step
+          sql`SELECT user_id, vault_id, version, dek_commitment_mac
               FROM password_vault_configs
               WHERE user_id = ${userId}
               FOR UPDATE`
@@ -748,7 +831,7 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
           throw new VaultEpochMismatchError();
         }
 
-        // 1. Require genuine Vault DEK ownership proof (blocks locked-vault recovery sabotage)
+        // 1. Require genuine Vault DEK ownership proof (Master Passphrase unlocked)
         if (
           !cfg.dek_commitment_mac ||
           !verifyDekCommitmentMac(input.dekProof, cfg.dek_commitment_mac, {
@@ -759,48 +842,18 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
           throw new InvalidVaultProofError();
         }
 
-        // 2. If Microsoft Authenticator 2FA is ALREADY enabled, require current valid 6-digit code
-        //    so a compromised Google session cannot silently disable or overwrite existing 2FA
-        if (cfg.totp_enabled) {
-          if (!cfg.totp_secret_enc || !input.currentTotpCode) {
-            throw new InvalidVaultProofError(
-              'Enter your current 6-digit Microsoft Authenticator code to change recovery or 2FA settings.'
-            );
-          }
-          const existingSecret = decryptServerSecret(cfg.totp_secret_enc, {
-            userId,
-            vaultId: input.vaultId,
-            purpose: 'totp',
-          });
-          try {
-            const prevStep =
-              cfg.totp_last_used_step === null ? null : Number(cfg.totp_last_used_step);
-            const curCheck = verifyTotpCode(
-              existingSecret,
-              input.currentTotpCode,
-              prevStep,
-              input.now.getTime()
-            );
-            if (!curCheck.valid) {
-              throw new InvalidVaultProofError(
-                'Your current 6-digit Microsoft Authenticator code did not match.'
-              );
-            }
-          } finally {
-            existingSecret.fill(0);
-          }
-        }
-
-        // 3. Lock & verify matching pending enrollment (by enrollmentId + vaultId + mode)
+        // 2. Lock & verify matching pending enrollment (by enrollmentId + vaultId + mode)
         const pendingLock = await tx.execute<{
           enrollment_id: string;
           vault_id: string;
           mode: string;
           totp_secret_enc: string;
           recovery_pepper_enc: string;
+          totp_wrap_key_enc: string | null;
           expires_at: Date | string;
         }>(
-          sql`SELECT enrollment_id, vault_id, mode, totp_secret_enc, recovery_pepper_enc, expires_at
+          sql`SELECT enrollment_id, vault_id, mode, totp_secret_enc, recovery_pepper_enc,
+                     totp_wrap_key_enc, expires_at
               FROM password_vault_pending_setups
               WHERE user_id = ${userId}
               FOR UPDATE`
@@ -818,13 +871,22 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
 
         let newTotpSecretEnc: string | null = null;
         let newTotpLastUsedStep: number | null = null;
+        let newTotpWrapKeyEnc: string | null = null;
+        let newTotpWrappedDek: string | null = null;
+        let newTotpWrappedDekIv: string | null = null;
         if (input.enableTotp) {
+          if (!pending.totp_wrap_key_enc || !input.totpWrappedDek || !input.totpWrappedDekIv) {
+            throw new PendingSetupExpiredError();
+          }
           newTotpLastUsedStep = verifyPendingTotp(pending.totp_secret_enc, input.totpCode, {
             userId,
             vaultId: input.vaultId,
             nowMs: input.now.getTime(),
           });
           newTotpSecretEnc = pending.totp_secret_enc;
+          newTotpWrapKeyEnc = pending.totp_wrap_key_enc;
+          newTotpWrappedDek = input.totpWrappedDek;
+          newTotpWrappedDekIv = input.totpWrappedDekIv;
         }
 
         await tx
@@ -842,16 +904,19 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
         const [updated] = await tx
           .update(passwordVaultConfigs)
           .set({
-            recoveryQuestion: input.recoveryQuestion,
-            recoverySalt: input.recoverySalt,
-            recoveryIterations: input.recoveryIterations,
-            recoveryProofMac: input.recoveryProofMac,
-            recoveryPepperEnc: pending.recovery_pepper_enc,
-            recoveryWrappedDek: input.recoveryWrappedDek,
-            recoveryWrappedDekIv: input.recoveryWrappedDekIv,
+            recoveryQuestion: input.enableQuestion ? (input.recoveryQuestion ?? null) : null,
+            recoverySalt: input.enableQuestion ? (input.recoverySalt ?? null) : null,
+            recoveryIterations: input.enableQuestion ? (input.recoveryIterations ?? null) : null,
+            recoveryProofMac: input.enableQuestion ? (input.recoveryProofMac ?? null) : null,
+            recoveryPepperEnc: input.enableQuestion ? pending.recovery_pepper_enc : null,
+            recoveryWrappedDek: input.enableQuestion ? (input.recoveryWrappedDek ?? null) : null,
+            recoveryWrappedDekIv: input.enableQuestion ? (input.recoveryWrappedDekIv ?? null) : null,
             totpEnabled: input.enableTotp,
             totpSecretEnc: newTotpSecretEnc,
             totpLastUsedStep: newTotpLastUsedStep,
+            totpWrapKeyEnc: newTotpWrapKeyEnc,
+            totpWrappedDek: newTotpWrappedDek,
+            totpWrappedDekIv: newTotpWrappedDekIv,
             updatedAt: input.now,
           })
           .where(eq(passwordVaultConfigs.userId, userId))
@@ -886,9 +951,11 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
           mode: string;
           totp_secret_enc: string;
           recovery_pepper_enc: string;
+          totp_wrap_key_enc: string | null;
           expires_at: Date | string;
         }>(
-          sql`SELECT enrollment_id, vault_id, mode, totp_secret_enc, recovery_pepper_enc, expires_at
+          sql`SELECT enrollment_id, vault_id, mode, totp_secret_enc, recovery_pepper_enc,
+                     totp_wrap_key_enc, expires_at
               FROM password_vault_pending_setups
               WHERE user_id = ${userId}
               FOR UPDATE`
@@ -906,13 +973,22 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
 
         let totpSecretEnc: string | null = null;
         let totpLastUsedStep: number | null = null;
+        let totpWrapKeyEnc: string | null = null;
+        let totpWrappedDek: string | null = null;
+        let totpWrappedDekIv: string | null = null;
         if (input.enableTotp) {
+          if (!pending.totp_wrap_key_enc || !input.totpWrappedDek || !input.totpWrappedDekIv) {
+            throw new PendingSetupExpiredError();
+          }
           totpLastUsedStep = verifyPendingTotp(pending.totp_secret_enc, input.totpCode, {
             userId,
             vaultId: input.vaultId,
             nowMs: now.getTime(),
           });
           totpSecretEnc = pending.totp_secret_enc;
+          totpWrapKeyEnc = pending.totp_wrap_key_enc;
+          totpWrappedDek = input.totpWrappedDek;
+          totpWrappedDekIv = input.totpWrappedDekIv;
         }
 
         // Verify caller provided re-encrypted ciphertexts for every existing entry with unique IVs
@@ -982,16 +1058,19 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
             masterWrappedDek: input.masterWrappedDek,
             masterWrappedDekIv: input.masterWrappedDekIv,
             dekCommitmentMac: input.dekCommitmentMac,
-            recoveryQuestion: input.recoveryQuestion,
-            recoverySalt: input.recoverySalt,
-            recoveryIterations: input.recoveryIterations,
-            recoveryProofMac: input.recoveryProofMac,
-            recoveryPepperEnc: pending.recovery_pepper_enc,
-            recoveryWrappedDek: input.recoveryWrappedDek,
-            recoveryWrappedDekIv: input.recoveryWrappedDekIv,
+            recoveryQuestion: input.enableQuestion ? (input.recoveryQuestion ?? null) : null,
+            recoverySalt: input.enableQuestion ? (input.recoverySalt ?? null) : null,
+            recoveryIterations: input.enableQuestion ? (input.recoveryIterations ?? null) : null,
+            recoveryProofMac: input.enableQuestion ? (input.recoveryProofMac ?? null) : null,
+            recoveryPepperEnc: input.enableQuestion ? pending.recovery_pepper_enc : null,
+            recoveryWrappedDek: input.enableQuestion ? (input.recoveryWrappedDek ?? null) : null,
+            recoveryWrappedDekIv: input.enableQuestion ? (input.recoveryWrappedDekIv ?? null) : null,
             totpEnabled: input.enableTotp,
             totpSecretEnc,
             totpLastUsedStep,
+            totpWrapKeyEnc,
+            totpWrappedDek,
+            totpWrappedDekIv,
             version: 2,
             updatedAt: now,
           })

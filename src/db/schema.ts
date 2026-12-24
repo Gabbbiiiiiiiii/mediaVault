@@ -125,6 +125,9 @@ export const passwordVaultConfigs = pgTable(
     totpEnabled: boolean('totp_enabled').notNull().default(false),
     totpSecretEnc: text('totp_secret_enc'),
     totpLastUsedStep: bigint('totp_last_used_step', { mode: 'number' }),
+    totpWrapKeyEnc: text('totp_wrap_key_enc'),
+    totpWrappedDek: text('totp_wrapped_dek'),
+    totpWrappedDekIv: text('totp_wrapped_dek_iv'),
     version: integer('version').notNull().default(2),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
@@ -154,6 +157,7 @@ export const passwordVaultPendingSetups = pgTable('password_vault_pending_setups
   mode: text('mode').notNull().default('setup'),
   totpSecretEnc: text('totp_secret_enc').notNull(),
   recoveryPepperEnc: text('recovery_pepper_enc').notNull(),
+  totpWrapKeyEnc: text('totp_wrap_key_enc'),
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 });
