@@ -2,7 +2,6 @@
 
 import dynamic from 'next/dynamic';
 import Image from 'next/image';
-import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import {
   GoogleAuthProvider,
@@ -12,15 +11,14 @@ import {
   type User,
 } from 'firebase/auth';
 import {
-  ArrowLeft,
   ArrowRight,
   Ban,
   CheckCircle2,
   DollarSign,
   EyeOff,
   KeyRound,
-  Lock,
   LogOut,
+  RefreshCw,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -158,6 +156,7 @@ export function AdminPortalPage() {
   const [roleError, setRoleError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [signInError, setSignInError] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
 
   // Interactive landing simulator state (strictly static specs — zero real data before auth)
   const [previewTab, setPreviewTab] = useState<AdminPreviewTab>('rbac');
@@ -230,15 +229,15 @@ export function AdminPortalPage() {
 
         // If an unauthorized user attempted to sign in directly on /admin, sign them out immediately
         if (initiatedOnAdmin && (res.status === 403 || res.status === 401 || res.status === 429)) {
-          const auth = getFirebaseClientAuth();
-          await signOut(auth).catch(() => undefined);
-          if (cancelled) return;
           setSignInError(
             res.status === 429
               ? res.message
               : 'Access denied: That Google account is not authorized for the Admin Portal and has been signed out.'
           );
-          setRoleState('idle');
+          const auth = getFirebaseClientAuth();
+          await signOut(auth).catch(() => {
+            if (!cancelled) setRoleState('denied');
+          });
           return;
         }
 
@@ -260,7 +259,7 @@ export function AdminPortalPage() {
     return () => {
       cancelled = true;
     };
-  }, [user]);
+  }, [user, retryTick]);
 
   async function handleAdminGoogleSignIn() {
     if (!configured || busy) return;
@@ -295,8 +294,17 @@ export function AdminPortalPage() {
       const auth = getFirebaseClientAuth();
       await signOut(auth);
       await signInWithPopup(auth, adminGoogleProvider);
-    } catch {
+    } catch (err: unknown) {
       adminSignInAttemptRef.current = false;
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      if (code === 'auth/popup-blocked') {
+        setSignInError('Your browser blocked the Google sign-in popup. Allow popups and try again.');
+      } else if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
+        setSignInError('Google sign-in could not be completed. Please try again.');
+      }
     } finally {
       setBusy(false);
     }
@@ -374,19 +382,12 @@ export function AdminPortalPage() {
           </div>
 
           <div className="flex items-center gap-3">
-            <Link
-              href="/"
-              className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-1.5 text-xs font-medium text-slate-300 backdrop-blur-md transition hover:border-white/20 hover:bg-white/10 hover:text-white"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" />
-              User Vault (/)
-            </Link>
             {configured ? (
               <button
                 type="button"
                 disabled={busy}
                 onClick={() => void handleAdminGoogleSignIn()}
-                className="hidden items-center gap-2 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-4 py-1.5 text-xs font-medium text-emerald-200 backdrop-blur-md transition hover:bg-emerald-500/25 active:scale-[0.98] disabled:opacity-50 sm:inline-flex"
+                className="inline-flex items-center gap-2 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-4 py-1.5 text-xs font-medium text-emerald-200 backdrop-blur-md transition hover:bg-emerald-500/25 active:scale-[0.98] disabled:opacity-50"
               >
                 <span>Admin Sign-In</span>
                 <ArrowRight className="h-3.5 w-3.5" />
@@ -773,25 +774,32 @@ export function AdminPortalPage() {
           </p>
 
           <div className="mt-6 flex flex-col gap-2.5">
-            <Link
-              href="/"
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-indigo-500"
-            >
-              <Lock className="h-4 w-4" />
-              Go to Your Personal Vault (/)
-            </Link>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void handleSwitchAccount()}
-              className="w-full rounded-xl border border-slate-700 bg-slate-900 px-4 py-2.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
-            >
-              Sign in with an Admin Google Account
-            </button>
+            {roleState === 'error' ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setRoleState('checking');
+                  setRetryTick((t) => t + 1);
+                }}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-emerald-500"
+              >
+                <RefreshCw className="h-4 w-4" />
+                Retry Verification
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleSwitchAccount()}
+                className="w-full rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
+              >
+                Sign in with an Admin Google Account
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void signOut(getFirebaseClientAuth())}
-              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-xs text-slate-400 transition hover:text-slate-200"
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-800 px-4 py-2.5 text-xs font-medium text-slate-300 transition hover:bg-slate-900 hover:text-white"
             >
               <LogOut className="h-3.5 w-3.5" />
               Sign out
@@ -823,13 +831,6 @@ export function AdminPortalPage() {
           </div>
 
           <div className="flex items-center gap-2">
-            <Link
-              href="/"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800"
-            >
-              <Lock className="h-3.5 w-3.5 text-indigo-400" />
-              User Vault (/)
-            </Link>
             <button
               type="button"
               onClick={() => void signOut(getFirebaseClientAuth())}
@@ -843,7 +844,7 @@ export function AdminPortalPage() {
       </header>
 
       <main className="p-5 md:p-8">
-        <AdminConsole user={user} />
+        <AdminConsole key={user.uid} user={user} />
       </main>
     </div>
   );

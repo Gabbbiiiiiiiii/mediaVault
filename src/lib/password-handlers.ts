@@ -214,6 +214,15 @@ async function enforcePasswordGate(
     };
   }
 
+  // Strict portal separation: administrator accounts cannot access the User Password Vault
+  if (user.isAdmin === true) {
+    throw new AuthError(
+      'Administrator accounts are restricted to the Admin Portal and cannot access the User Vault.',
+      403,
+      'ADMIN_ACCOUNT_RESTRICTED'
+    );
+  }
+
   return { ok: true, user };
 }
 

@@ -177,7 +177,17 @@ function mapFirebaseAuthError(err: unknown): string | null {
   return 'Google sign-in could not be completed. Please try again.';
 }
 
-export function AuthGate() {
+export interface AuthGateProps {
+  externalError?: string | null;
+  onSignInStart?: () => void;
+  onSignInCancel?: () => void;
+}
+
+export function AuthGate({
+  externalError = null,
+  onSignInStart,
+  onSignInCancel,
+}: AuthGateProps = {}) {
   const configured = isFirebaseConfigured();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -217,16 +227,20 @@ export function AuthGate() {
     if (!configured || busy) return;
     setError(null);
     setBusy(true);
+    onSignInStart?.();
     try {
       const auth = getFirebaseClientAuth();
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
+      onSignInCancel?.();
       const friendly = mapFirebaseAuthError(err);
       if (friendly) setError(friendly);
     } finally {
       setBusy(false);
     }
   }
+
+  const displayedError = error ?? externalError;
 
   const currentUpload = UPLOAD_SAMPLES[uploadSample];
   const currentInspect = INSPECT_SAMPLES[inspectSample];
@@ -637,12 +651,12 @@ export function AuthGate() {
                     ) : null}
                   </button>
 
-                  {error ? (
+                  {displayedError ? (
                     <div
                       role="alert"
                       className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs leading-relaxed text-rose-200"
                     >
-                      {error}
+                      {displayedError}
                     </div>
                   ) : null}
 

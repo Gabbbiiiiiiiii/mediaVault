@@ -1,7 +1,7 @@
 import type { NextRequest, NextResponse } from 'next/server';
 import type { MediaItem } from '@/db/schema';
 import { AuthError, requireAuth, type TokenVerifier } from './auth';
-import { apiError, privateJson } from './http';
+import { apiError, getTrustedClientIp, privateJson } from './http';
 import {
   buildR2Key,
   classifyMime,
@@ -40,10 +40,8 @@ export interface HandlerDeps {
   triggerThumbnail?: typeof triggerThumbnailJob;
 }
 
-function resolveDeps(overrides?: HandlerDeps) {
+function resolveStorageDeps(overrides?: HandlerDeps) {
   return {
-    verifyToken: overrides?.verifyToken,
-    rateLimiter: overrides?.rateLimiter ?? checkRateLimit,
     repo: overrides?.repo ?? createMediaRepo(),
     r2: overrides?.r2 ?? getR2Storage(),
     triggerThumbnail: overrides?.triggerThumbnail ?? triggerThumbnailJob,
@@ -96,13 +94,34 @@ type AuthGateResult =
   | { ok: false; error: NextResponse }
   | { ok: true; user: { uid: string; email: string | null }; rl: RateLimitResult };
 
+/**
+ * Enforces pre-auth IP throttling, verified non-revoked authentication, per-UID rate limiting,
+ * and strict User-Vault-only role isolation (blocks admin accounts with 403) BEFORE touching DB/R2.
+ */
 async function authenticateAndLimit(
   req: NextRequest,
   tier: RateLimitTier,
-  deps: ReturnType<typeof resolveDeps>
+  overrides?: Pick<HandlerDeps, 'verifyToken' | 'rateLimiter'>
 ): Promise<AuthGateResult> {
-  const user = await requireAuth(req, deps.verifyToken);
-  const rl = await deps.rateLimiter(tier, user.uid);
+  const rateLimiter = overrides?.rateLimiter ?? checkRateLimit;
+  const ip = getTrustedClientIp(req);
+  if (ip !== 'unknown' || process.env.NODE_ENV === 'production') {
+    const preRl = await rateLimiter('userPreAuth', `ip:${ip}`);
+    if (!preRl.allowed) {
+      return {
+        ok: false,
+        error: apiError(
+          429,
+          'RATE_LIMITED',
+          'Too many requests. Please slow down and try again.',
+          rateLimitHeaders(preRl)
+        ),
+      };
+    }
+  }
+
+  const user = await requireAuth(req, overrides?.verifyToken);
+  const rl = await rateLimiter(tier, user.uid);
   if (!rl.allowed) {
     return {
       ok: false,
@@ -114,6 +133,15 @@ async function authenticateAndLimit(
       ),
     };
   }
+
+  if (user.isAdmin === true) {
+    throw new AuthError(
+      'Administrator accounts are restricted to the Admin Portal and cannot access the User Vault.',
+      403,
+      'ADMIN_ACCOUNT_RESTRICTED'
+    );
+  }
+
   return { ok: true, user, rl };
 }
 
@@ -147,8 +175,7 @@ export async function handleUploadUrl(
   overrides?: HandlerDeps
 ): Promise<NextResponse> {
   try {
-    const deps = resolveDeps(overrides);
-    const gate = await authenticateAndLimit(req, 'uploadUrl', deps);
+    const gate = await authenticateAndLimit(req, 'uploadUrl', overrides);
     if (!gate.ok) return gate.error;
 
     const bodyRes = await readJsonBody(req);
@@ -166,6 +193,8 @@ export async function handleUploadUrl(
     if (!category) {
       return apiError(422, 'UNSUPPORTED_MEDIA_TYPE', 'File type is not allowed');
     }
+
+    const deps = resolveStorageDeps(overrides);
 
     const safeDisplayName = sanitizeFileName(fileName);
     const pending = await deps.repo.reserveUpload(gate.user.uid, {
@@ -215,8 +244,7 @@ export async function handleCompleteUpload(
   overrides?: HandlerDeps
 ): Promise<NextResponse> {
   try {
-    const deps = resolveDeps(overrides);
-    const gate = await authenticateAndLimit(req, 'complete', deps);
+    const gate = await authenticateAndLimit(req, 'complete', overrides);
     if (!gate.ok) return gate.error;
 
     const bodyRes = await readJsonBody(req);
@@ -228,6 +256,8 @@ export async function handleCompleteUpload(
     if (!parsed.success) {
       return apiError(422, 'VALIDATION_ERROR', 'Invalid completion payload');
     }
+
+    const deps = resolveStorageDeps(overrides);
 
     const item = await deps.repo.getOwnedMedia(gate.user.uid, parsed.data.mediaId);
     if (!item || item.status !== 'pending') {
@@ -309,8 +339,7 @@ export async function handleListMedia(
   overrides?: HandlerDeps
 ): Promise<NextResponse> {
   try {
-    const deps = resolveDeps(overrides);
-    const gate = await authenticateAndLimit(req, 'list', deps);
+    const gate = await authenticateAndLimit(req, 'list', overrides);
     if (!gate.ok) return gate.error;
 
     const search = req.nextUrl.searchParams;
@@ -324,6 +353,8 @@ export async function handleListMedia(
     if (!parsed.success) {
       return apiError(422, 'VALIDATION_ERROR', 'Invalid query parameters');
     }
+
+    const deps = resolveStorageDeps(overrides);
 
     const { items, nextCursor } = await deps.repo.listMedia(gate.user.uid, parsed.data);
 
@@ -365,14 +396,15 @@ export async function handleGetMediaUrl(
   overrides?: HandlerDeps
 ): Promise<NextResponse> {
   try {
-    const deps = resolveDeps(overrides);
-    const gate = await authenticateAndLimit(req, 'previewUrl', deps);
+    const gate = await authenticateAndLimit(req, 'previewUrl', overrides);
     if (!gate.ok) return gate.error;
 
     const idParsed = mediaIdParamSchema.safeParse(rawMediaId);
     if (!idParsed.success) {
       return apiError(422, 'INVALID_ID', 'Invalid media identifier');
     }
+
+    const deps = resolveStorageDeps(overrides);
 
     const item = await deps.repo.getOwnedMedia(gate.user.uid, idParsed.data);
     if (!item || item.status === 'pending') {
@@ -406,7 +438,7 @@ async function executeMediaAction(
   userId: string,
   ids: string[],
   action: MediaAction,
-  deps: ReturnType<typeof resolveDeps>
+  deps: ReturnType<typeof resolveStorageDeps>
 ) {
   if (action === 'permanent_delete') {
     // Only permanently delete items owned by userId that are already in Trash (status = 'deleted')
@@ -439,8 +471,7 @@ export async function handleMutateSingle(
   overrides?: HandlerDeps
 ): Promise<NextResponse> {
   try {
-    const deps = resolveDeps(overrides);
-    const gate = await authenticateAndLimit(req, 'mutate', deps);
+    const gate = await authenticateAndLimit(req, 'mutate', overrides);
     if (!gate.ok) return gate.error;
 
     const idParsed = mediaIdParamSchema.safeParse(rawMediaId);
@@ -457,6 +488,8 @@ export async function handleMutateSingle(
     if (!parsed.success) {
       return apiError(422, 'VALIDATION_ERROR', 'Invalid media action');
     }
+
+    const deps = resolveStorageDeps(overrides);
 
     const result = await executeMediaAction(gate.user.uid, [idParsed.data], parsed.data.action, deps);
     if (result.updatedCount === 0) {
@@ -478,8 +511,7 @@ export async function handleMutateBatch(
   overrides?: HandlerDeps
 ): Promise<NextResponse> {
   try {
-    const deps = resolveDeps(overrides);
-    const gate = await authenticateAndLimit(req, 'mutate', deps);
+    const gate = await authenticateAndLimit(req, 'mutate', overrides);
     if (!gate.ok) return gate.error;
 
     const bodyRes = await readJsonBody(req);
@@ -491,6 +523,8 @@ export async function handleMutateBatch(
     if (!parsed.success) {
       return apiError(422, 'VALIDATION_ERROR', 'Invalid batch payload');
     }
+
+    const deps = resolveStorageDeps(overrides);
 
     const uniqueIds = Array.from(new Set(parsed.data.ids));
     const result = await executeMediaAction(gate.user.uid, uniqueIds, parsed.data.action, deps);
@@ -510,10 +544,10 @@ export async function handleGetQuota(
   overrides?: HandlerDeps
 ): Promise<NextResponse> {
   try {
-    const deps = resolveDeps(overrides);
-    const gate = await authenticateAndLimit(req, 'list', deps);
+    const gate = await authenticateAndLimit(req, 'list', overrides);
     if (!gate.ok) return gate.error;
 
+    const deps = resolveStorageDeps(overrides);
     const quota = await deps.repo.getQuotaSummary(gate.user.uid);
     return privateJson(quota);
   } catch (err) {

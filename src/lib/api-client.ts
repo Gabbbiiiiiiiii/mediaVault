@@ -168,6 +168,39 @@ export async function fetchCurrentUserRole(
   return parseApiResponse(res);
 }
 
+export async function verifyUserSession(
+  user: User,
+  forceRefresh = false
+): Promise<
+  | { ok: true; uid: string; email: string | null }
+  | { ok: false; status: number; code: string; message: string }
+> {
+  const token = await user.getIdToken(forceRefresh);
+  const res = await fetch('/api/user/verify', {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    verified?: boolean;
+    uid?: string;
+    email?: string | null;
+    error?: { code?: string; message?: string };
+  };
+  if (res.ok && data.verified === true && typeof data.uid === 'string') {
+    return { ok: true, uid: data.uid, email: data.email ?? null };
+  }
+  return {
+    ok: false,
+    status: res.status,
+    code: data.error?.code ?? `HTTP_${res.status}`,
+    message:
+      data.error?.message ??
+      'Administrator accounts cannot access the User Vault.',
+  };
+}
+
 export async function verifyAdminSession(
   user: User,
   forceRefresh = false

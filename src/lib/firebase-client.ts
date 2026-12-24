@@ -34,3 +34,4 @@ export function getFirebaseClientAuth(): Auth {
 }
 
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });

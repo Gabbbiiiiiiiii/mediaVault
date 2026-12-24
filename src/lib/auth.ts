@@ -111,6 +111,25 @@ export async function requireAuth(
 }
 
 /**
+ * Enforces both valid non-revoked authentication AND standard non-admin user role.
+ * Strictly blocks administrator accounts from accessing User Vault APIs.
+ */
+export async function requireUser(
+  req: NextRequest,
+  verifier: TokenVerifier = defaultVerifyToken
+): Promise<AuthenticatedUser & { isAdmin: false }> {
+  const user = await requireAuth(req, verifier);
+  if (user.isAdmin === true) {
+    throw new AuthError(
+      'Administrator accounts are restricted to the Admin Portal and cannot access the User Vault.',
+      403,
+      'ADMIN_ACCOUNT_RESTRICTED'
+    );
+  }
+  return { ...user, isAdmin: false };
+}
+
+/**
  * Enforces both valid non-revoked authentication AND server-verified admin role.
  */
 export async function requireAdmin(

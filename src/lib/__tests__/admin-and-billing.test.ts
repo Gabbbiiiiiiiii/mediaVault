@@ -6,13 +6,21 @@ import {
   handleAdminVerify,
   handleGetAdminOverview,
   handleGetAuthMe,
+  handleUserVerify,
   type AdminAuthDirectory,
   type AdminHandlerDeps,
   type DirectoryUserRecord,
 } from '../admin-handlers';
-import { AuthError, isAdminDecodedToken, type TokenVerifier } from '../auth';
+import { AuthError, isAdminDecodedToken, requireUser, type TokenVerifier } from '../auth';
 import { calculateSystemBilling } from '../billing';
+import { handleGetQuota, handleListMedia, handleUploadUrl } from '../media-handlers';
 import type { AdminRepository, AdminUserStorageAggregate } from '../media-repo';
+import {
+  handleCreatePasswordEntry,
+  handleListPasswords,
+  handleResetPasswordVault,
+  handleSetupPasswordVault,
+} from '../password-handlers';
 import { resetDevRateLimits } from '../rate-limit';
 
 const ADMIN_TOKEN = 'adminaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbb.cccccccccccccccccccc';
@@ -64,7 +72,7 @@ function createAdminHarness() {
       {
         userId: 'uid_alice',
         usedBytes: 2_147_483_648, // 2 GB
-        quotaBytes: 10_737_418_240, // 10 GB
+        quotaBytes: 16_106_127_360, // 15 GB (> 10 GB R2 free tier -> triggers overcommit warning)
         storedBytes: 2_147_483_648,
         countsByStatus: { pending: 0, active: 14, archived: 2, deleted: 1 },
       },
@@ -247,13 +255,17 @@ describe('Admin RBAC, Privacy Isolation & Developer Billing Engine', () => {
     expect(rawText).not.toContain('originalName');
 
     const body = JSON.parse(rawText) as {
-      summary: { totalUsers: number; totalStoredBytes: number };
+      summary: { totalUsers: number; totalStoredBytes: number; totalAllocatedQuotaBytes: number };
       billing: { estimatedMonthlyUsd: number; quotaOvercommitWarning: string | null };
+      users: Array<{ uid: string; isAdmin: boolean; quotaBytes: number }>;
     };
     expect(body.summary.totalUsers).toBe(2);
     expect(body.summary.totalStoredBytes).toBe(2_147_483_648);
     expect(body.billing.estimatedMonthlyUsd).toBe(0);
-    // 2 active users * 10 GB = 20 GB promised > 10 GB R2 free tier -> triggers overcommit warning
+    // Admin account has 0 User Vault quota and does NOT inflate totalAllocatedQuotaBytes (only Alice's 15 GB counts)
+    expect(body.users.find((u) => u.uid === 'uid_admin')?.quotaBytes).toBe(0);
+    expect(body.summary.totalAllocatedQuotaBytes).toBe(16_106_127_360);
+    // 15 GB promised > 10 GB R2 free tier -> triggers overcommit warning
     expect(body.billing.quotaOvercommitWarning).toBeTruthy();
 
     // Update Alice's quota to 5 GB
@@ -464,5 +476,126 @@ describe('Admin RBAC, Privacy Isolation & Developer Billing Engine', () => {
     expect(truncBody.summary.monthlyActiveUsers30d).toBe(2);
     const fbSvc = truncBody.billing.services.find((s) => s.id === 'firebase_auth');
     expect(fbSvc?.measurementKind).toBe('estimated');
+  });
+
+  it('strictly blocks admin accounts from User Vault (/api/user/verify, /api/media/*, /api/passwords/*) and admin quota edits', async () => {
+    const { deps } = createAdminHarness();
+
+    // Standard user passes /api/user/verify (200) and requireUser()
+    const userVerifyOk = await handleUserVerify(
+      new NextRequest('http://localhost:3000/api/user/verify', {
+        headers: { Authorization: `Bearer ${USER_TOKEN}` },
+      }),
+      deps
+    );
+    expect(userVerifyOk.status).toBe(200);
+    expect(await userVerifyOk.json()).toEqual({
+      verified: true,
+      uid: 'uid_alice',
+      email: 'alice@example.com',
+    });
+
+    const verifiedUser = await requireUser(
+      new NextRequest('http://localhost:3000/api/user/verify', {
+        headers: { Authorization: `Bearer ${USER_TOKEN}` },
+      }),
+      mockVerifyToken
+    );
+    expect(verifiedUser.isAdmin).toBe(false);
+
+    // Admin account is strictly blocked with 403 ADMIN_ACCOUNT_RESTRICTED on /api/user/verify
+    const adminOnUserVerify = await handleUserVerify(
+      new NextRequest('http://localhost:3000/api/user/verify', {
+        headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+      }),
+      deps
+    );
+    expect(adminOnUserVerify.status).toBe(403);
+    const adminVerifyErr = (await adminOnUserVerify.json()) as { error: { code: string } };
+    expect(adminVerifyErr.error.code).toBe('ADMIN_ACCOUNT_RESTRICTED');
+
+    // Admin account is strictly blocked on ALL Media Vault & Password Vault APIs without even touching DB/R2
+    const prevDbUrl = process.env.DATABASE_URL;
+    try {
+      delete process.env.DATABASE_URL;
+
+      const mediaList = await handleListMedia(
+        new NextRequest('http://localhost:3000/api/media', {
+          headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+        }),
+        { verifyToken: mockVerifyToken }
+      );
+      expect(mediaList.status).toBe(403);
+
+      const mediaQuota = await handleGetQuota(
+        new NextRequest('http://localhost:3000/api/media/quota', {
+          headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+        }),
+        { verifyToken: mockVerifyToken }
+      );
+      expect(mediaQuota.status).toBe(403);
+
+      const mediaUpload = await handleUploadUrl(
+        new NextRequest('http://localhost:3000/api/media/upload-url', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${ADMIN_TOKEN}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fileName: 'a.jpg', mimeType: 'image/jpeg', fileSize: 1024 }),
+        }),
+        { verifyToken: mockVerifyToken }
+      );
+      expect(mediaUpload.status).toBe(403);
+
+      const pwList = await handleListPasswords(
+        new NextRequest('http://localhost:3000/api/passwords', {
+          headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+        }),
+        { verifyToken: mockVerifyToken }
+      );
+      expect(pwList.status).toBe(403);
+
+      const pwSetup = await handleSetupPasswordVault(
+        new NextRequest('http://localhost:3000/api/passwords/setup', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${ADMIN_TOKEN}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        }),
+        { verifyToken: mockVerifyToken }
+      );
+      expect(pwSetup.status).toBe(403);
+
+      const pwCreate = await handleCreatePasswordEntry(
+        new NextRequest('http://localhost:3000/api/passwords', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${ADMIN_TOKEN}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        }),
+        { verifyToken: mockVerifyToken }
+      );
+      expect(pwCreate.status).toBe(403);
+
+      const pwReset = await handleResetPasswordVault(
+        new NextRequest('http://localhost:3000/api/passwords/reset', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${ADMIN_TOKEN}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ confirmReset: true }),
+        }),
+        { verifyToken: mockVerifyToken }
+      );
+      expect(pwReset.status).toBe(403);
+    } finally {
+      if (prevDbUrl) process.env.DATABASE_URL = prevDbUrl;
+    }
+
+    // Editing an admin account's User Vault quota is also rejected (403 CANNOT_EDIT_ADMIN_QUOTA)
+    const editAdminQuota = await handleAdminUpdateUserQuota(
+      new NextRequest('http://localhost:3000/api/admin/users/uid_admin/quota', {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${ADMIN_TOKEN}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ quotaBytes: 5_368_709_120 }),
+      }),
+      'uid_admin',
+      deps
+    );
+    expect(editAdminQuota.status).toBe(403);
   });
 });

@@ -220,7 +220,7 @@ async function enforceAdminGate(
 ): Promise<AdminGateResult> {
   const rateLimiter = overrides?.rateLimiter ?? checkRateLimit;
   const ip = getTrustedClientIp(req);
-  if (ip !== 'unknown') {
+  if (ip !== 'unknown' || process.env.NODE_ENV === 'production') {
     const preRl = await rateLimiter('adminPreAuth', `ip:${ip}`);
     if (!preRl.allowed) {
       return {
@@ -299,6 +299,63 @@ export async function handleAdminVerify(
   }
 }
 
+/**
+ * Dedicated server-side verification gate for the User Vault (/).
+ * Returns 200 ONLY for standard (non-admin) users; strictly rejects admin accounts with 403.
+ */
+export async function handleUserVerify(
+  req: NextRequest,
+  overrides?: Pick<AdminHandlerDeps, 'verifyToken' | 'rateLimiter'>
+): Promise<NextResponse> {
+  try {
+    const rateLimiter = overrides?.rateLimiter ?? checkRateLimit;
+    const ip = getTrustedClientIp(req);
+    if (ip !== 'unknown' || process.env.NODE_ENV === 'production') {
+      const preRl = await rateLimiter('userPreAuth', `ip:${ip}`);
+      if (!preRl.allowed) {
+        return apiError(
+          429,
+          'RATE_LIMITED',
+          'Too many requests. Please slow down and try again.',
+          rateLimitHeaders(preRl)
+        );
+      }
+    }
+
+    const user = await requireAuth(req, overrides?.verifyToken);
+    const rl = await rateLimiter('authMe', user.uid);
+    if (!rl.allowed) {
+      return apiError(
+        429,
+        'RATE_LIMITED',
+        'Too many requests. Please slow down and try again.',
+        rateLimitHeaders(rl)
+      );
+    }
+
+    if (user.isAdmin === true) {
+      console.warn('[MediaVault Security] Blocked admin account from User Vault', {
+        uid: user.uid,
+        path: req.nextUrl.pathname,
+        ip,
+      });
+      throw new AuthError(
+        'Administrator accounts are restricted to the Admin Portal and cannot access the User Vault.',
+        403,
+        'ADMIN_ACCOUNT_RESTRICTED'
+      );
+    }
+
+    return privateJson({
+      verified: true,
+      uid: user.uid,
+      email: user.email,
+    });
+  } catch (err) {
+    return handleAdminError(err);
+  }
+}
+
 export async function handleGetAuthMe(
   req: NextRequest,
   overrides?: Pick<AdminHandlerDeps, 'verifyToken' | 'rateLimiter'>
@@ -306,8 +363,8 @@ export async function handleGetAuthMe(
   try {
     const rateLimiter = overrides?.rateLimiter ?? checkRateLimit;
     const ip = getTrustedClientIp(req);
-    if (ip !== 'unknown') {
-      const preRl = await rateLimiter('adminPreAuth', `ip:${ip}`);
+    if (ip !== 'unknown' || process.env.NODE_ENV === 'production') {
+      const preRl = await rateLimiter('userPreAuth', `ip:${ip}`);
       if (!preRl.allowed) {
         return apiError(
           429,
@@ -373,13 +430,21 @@ export async function handleGetAdminOverview(
 
     for (const u of directoryRes.users) {
       seenUids.add(u.uid);
+      const userIsAdmin = isAdminDecodedToken({
+        admin: u.hasAdminClaim,
+        email: u.email,
+        email_verified: u.emailVerified,
+      });
       const storage = storageByUid.get(u.uid);
-      const quotaBytes = storage?.quotaBytes ?? defaultQuota;
+      const quotaBytes = userIsAdmin ? 0 : (storage?.quotaBytes ?? defaultQuota);
       const usedBytes = storage ? Math.max(storage.usedBytes, storage.storedBytes) : 0;
 
       if (u.disabled) {
         bannedUsers += 1;
         // Disabled accounts cannot upload more, but existing stored objects still incur R2 storage
+        totalAllocatedQuotaBytes += storage?.storedBytes ?? 0;
+      } else if (userIsAdmin) {
+        // Admin accounts are strictly excluded from User Vault uploads (only legacy stored bytes count)
         totalAllocatedQuotaBytes += storage?.storedBytes ?? 0;
       } else {
         totalAllocatedQuotaBytes += Math.max(quotaBytes, storage?.storedBytes ?? 0);
@@ -396,11 +461,7 @@ export async function handleGetAdminOverview(
         email: u.email,
         displayName: u.displayName,
         disabled: u.disabled,
-        isAdmin: isAdminDecodedToken({
-          admin: u.hasAdminClaim,
-          email: u.email,
-          email_verified: u.emailVerified,
-        }),
+        isAdmin: userIsAdmin,
         createdAt: u.createdAt,
         lastSignInAt: u.lastSignInAt,
         usedBytes,
@@ -517,6 +578,19 @@ export async function handleAdminUpdateUserQuota(
     const targetUser = await directory.getUser(uidParsed.data);
     if (!targetUser) {
       return apiError(404, 'USER_NOT_FOUND', 'Target user account does not exist');
+    }
+
+    const targetIsAdmin = isAdminDecodedToken({
+      admin: targetUser.hasAdminClaim,
+      email: targetUser.email,
+      email_verified: targetUser.emailVerified,
+    });
+    if (targetIsAdmin) {
+      return apiError(
+        403,
+        'CANNOT_EDIT_ADMIN_QUOTA',
+        'Administrator accounts do not have User Vault storage quotas'
+      );
     }
 
     const adminRepo = overrides?.adminRepo ?? createAdminRepo();

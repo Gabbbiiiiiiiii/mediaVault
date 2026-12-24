@@ -742,92 +742,102 @@ export function AdminConsole({ user }: { user: User }) {
                               </span>
                             </div>
 
-                            {/* Per-User Storage Bar (aggregate only — zero filenames) */}
-                            <div className="pt-2">
-                              <div className="mb-1 flex items-center justify-between text-[11px]">
-                                <span className="text-slate-300">
-                                  {formatBytes(u.usedBytes)} of {formatBytes(u.quotaBytes)} used
-                                </span>
-                                <span className="font-mono text-slate-400">{pct}%</span>
+                            {/* Per-User Storage Bar (aggregate only — zero filenames; admins have no User Vault) */}
+                            {u.isAdmin ? (
+                              <p className="pt-1 text-[11px] text-emerald-300/80">
+                                Restricted to Admin Portal · No User Vault storage quota
+                              </p>
+                            ) : (
+                              <div className="pt-2">
+                                <div className="mb-1 flex items-center justify-between text-[11px]">
+                                  <span className="text-slate-300">
+                                    {formatBytes(u.usedBytes)} of {formatBytes(u.quotaBytes)} used
+                                  </span>
+                                  <span className="font-mono text-slate-400">{pct}%</span>
+                                </div>
+                                <div className="h-1.5 w-full max-w-md overflow-hidden rounded-full bg-slate-800">
+                                  <div
+                                    className={`h-full rounded-full ${
+                                      pct >= 90 ? 'bg-rose-500' : 'bg-indigo-500'
+                                    }`}
+                                    style={{ width: `${Math.max(pct, u.usedBytes > 0 ? 2 : 0)}%` }}
+                                  />
+                                </div>
                               </div>
-                              <div className="h-1.5 w-full max-w-md overflow-hidden rounded-full bg-slate-800">
-                                <div
-                                  className={`h-full rounded-full ${
-                                    pct >= 90 ? 'bg-rose-500' : 'bg-indigo-500'
-                                  }`}
-                                  style={{ width: `${Math.max(pct, u.usedBytes > 0 ? 2 : 0)}%` }}
-                                />
-                              </div>
-                            </div>
+                            )}
                           </div>
 
                           {/* Controls */}
                           <div className="flex flex-wrap items-center gap-2">
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() =>
-                                isEditing ? setEditingUid(null) : startEditQuota(u)
-                              }
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
-                            >
-                              <SlidersHorizontal className="h-3.5 w-3.5 text-indigo-400" />
-                              {isEditing ? 'Cancel' : 'Edit Quota'}
-                            </button>
-
                             {isSelf || u.isAdmin ? (
-                              <span className="rounded-lg border border-slate-800 px-3 py-1.5 text-xs text-slate-500">
-                                Protected
+                              <span className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300">
+                                Admin Portal Only
                               </span>
-                            ) : isConfirmingBan ? (
-                              <div className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 p-1">
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => void toggleBan(u)}
-                                  className="rounded-md bg-rose-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50"
-                                >
-                                  {isBusy
-                                    ? 'Working…'
-                                    : u.disabled
-                                      ? 'Confirm Unban'
-                                      : 'Confirm Ban'}
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => setConfirmBanUid(null)}
-                                  className="rounded-md px-2 py-1 text-xs text-slate-300 hover:bg-slate-800"
-                                >
-                                  Cancel
-                                </button>
-                              </div>
                             ) : (
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => {
-                                  setEditingUid(null);
-                                  setConfirmBanUid(u.uid);
-                                }}
-                                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
-                                  u.disabled
-                                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
-                                    : 'border-rose-500/40 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20'
-                                }`}
-                              >
-                                {u.disabled ? (
-                                  <>
-                                    <UserCheck className="h-3.5 w-3.5" />
-                                    Unban
-                                  </>
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    isEditing ? setEditingUid(null) : startEditQuota(u)
+                                  }
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
+                                >
+                                  <SlidersHorizontal className="h-3.5 w-3.5 text-indigo-400" />
+                                  {isEditing ? 'Cancel' : 'Edit Quota'}
+                                </button>
+
+                                {isConfirmingBan ? (
+                                  <div className="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 p-1">
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => void toggleBan(u)}
+                                      className="rounded-md bg-rose-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+                                    >
+                                      {isBusy
+                                        ? 'Working…'
+                                        : u.disabled
+                                          ? 'Confirm Unban'
+                                          : 'Confirm Ban'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => setConfirmBanUid(null)}
+                                      className="rounded-md px-2 py-1 text-xs text-slate-300 hover:bg-slate-800"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
                                 ) : (
-                                  <>
-                                    <Ban className="h-3.5 w-3.5" />
-                                    Ban
-                                  </>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => {
+                                      setEditingUid(null);
+                                      setConfirmBanUid(u.uid);
+                                    }}
+                                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
+                                      u.disabled
+                                        ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                                        : 'border-rose-500/40 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20'
+                                    }`}
+                                  >
+                                    {u.disabled ? (
+                                      <>
+                                        <UserCheck className="h-3.5 w-3.5" />
+                                        Unban
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Ban className="h-3.5 w-3.5" />
+                                        Ban
+                                      </>
+                                    )}
+                                  </button>
                                 )}
-                              </button>
+                              </>
                             )}
                           </div>
                         </div>
