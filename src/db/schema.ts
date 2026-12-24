@@ -2,12 +2,15 @@ import { sql } from 'drizzle-orm';
 import {
   bigint,
   check,
+  foreignKey,
   index,
   integer,
   pgEnum,
   pgTable,
   text,
   timestamp,
+  unique,
+  uniqueIndex,
   uuid,
 } from 'drizzle-orm/pg-core';
 
@@ -93,8 +96,70 @@ export const userQuotas = pgTable(
   ]
 );
 
+/**
+ * Per-user zero-knowledge Password Vault KDF parameters and encrypted verifier sentinel.
+ * The server never receives the user's master passphrase or derived AES-256-GCM key.
+ */
+export const passwordVaultConfigs = pgTable(
+  'password_vault_configs',
+  {
+    userId: text('user_id').primaryKey(),
+    vaultId: uuid('vault_id').notNull(),
+    kdfSalt: text('kdf_salt').notNull(),
+    kdfIterations: integer('kdf_iterations').notNull().default(600_000),
+    verifierIv: text('verifier_iv').notNull(),
+    verifierCiphertext: text('verifier_ciphertext').notNull(),
+    version: integer('version').notNull().default(1),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    unique('uq_password_vault_user_epoch').on(table.userId, table.vaultId),
+    check(
+      'password_vault_configs_iterations_range',
+      sql`${table.kdfIterations} >= 310000 AND ${table.kdfIterations} <= 2000000`
+    ),
+    check('password_vault_configs_version_positive', sql`${table.version} >= 1`),
+  ]
+);
+
+/**
+ * Owner-scoped zero-knowledge encrypted password entries (AES-256-GCM ciphertext + 96-bit IV).
+ * All sensitive fields (title, website, username, password, notes, category) reside strictly inside ciphertext.
+ * Composite FK (user_id, vault_id) guarantees entries can never outlive or cross a vault reset epoch.
+ */
+export const passwordEntries = pgTable(
+  'password_entries',
+  {
+    id: uuid('id').primaryKey(),
+    userId: text('user_id').notNull(),
+    vaultId: uuid('vault_id').notNull(),
+    iv: text('iv').notNull(),
+    ciphertext: text('ciphertext').notNull(),
+    version: integer('version').notNull().default(1),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.userId, table.vaultId],
+      foreignColumns: [passwordVaultConfigs.userId, passwordVaultConfigs.vaultId],
+      name: 'fk_password_entries_vault_epoch',
+    }).onDelete('cascade'),
+    uniqueIndex('uq_password_entries_user_iv').on(table.userId, table.iv),
+    index('idx_password_entries_user_updated').on(
+      table.userId,
+      table.updatedAt.desc(),
+      table.id.desc()
+    ),
+    check('password_entries_version_positive', sql`${table.version} >= 1`),
+  ]
+);
+
 export type MediaItem = typeof mediaItems.$inferSelect;
 export type NewMediaItem = typeof mediaItems.$inferInsert;
 export type MediaStatus = (typeof mediaStatusEnum.enumValues)[number];
 export type MediaCategory = (typeof mediaCategoryEnum.enumValues)[number];
 export type UserQuota = typeof userQuotas.$inferSelect;
+export type PasswordVaultConfig = typeof passwordVaultConfigs.$inferSelect;
+export type PasswordEntryRow = typeof passwordEntries.$inferSelect;

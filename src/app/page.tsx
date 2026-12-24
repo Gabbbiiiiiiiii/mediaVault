@@ -32,5 +32,5 @@ export default function HomePage() {
     return <AuthGate />;
   }
 
-  return <VaultDashboard user={user} />;
+  return <VaultDashboard key={user.uid} user={user} />;
 }

@@ -5,6 +5,7 @@ export interface AuthenticatedUser {
   uid: string;
   email: string | null;
   isAdmin?: boolean;
+  authTime?: number;
 }
 
 export class AuthError extends Error {
@@ -66,6 +67,7 @@ async function defaultVerifyToken(idToken: string): Promise<AuthenticatedUser> {
     uid: decoded.uid,
     email: typeof decoded.email === 'string' ? decoded.email : null,
     isAdmin: isAdminDecodedToken(decoded),
+    authTime: typeof decoded.auth_time === 'number' ? decoded.auth_time : undefined,
   };
 }
 

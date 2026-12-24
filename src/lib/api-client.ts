@@ -4,10 +4,30 @@ import type { User } from 'firebase/auth';
 import type { AdminOverviewResponse } from './admin-handlers';
 import type { PublicMediaItem } from './media-handlers';
 import type { QuotaSummary } from './media-repo';
+import type {
+  PublicEncryptedPasswordEntry,
+  PublicVaultConfig,
+} from './password-handlers';
 import type { MediaAction } from './validation';
 
-async function authHeaders(user: User, json = false): Promise<HeadersInit> {
-  const token = await user.getIdToken();
+export class ApiClientError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(message: string, status: number, code: string) {
+    super(message);
+    this.name = 'ApiClientError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function authHeaders(
+  user: User,
+  json = false,
+  forceRefresh = false
+): Promise<HeadersInit> {
+  const token = await user.getIdToken(forceRefresh);
   return {
     Authorization: `Bearer ${token}`,
     ...(json ? { 'Content-Type': 'application/json' } : {}),
@@ -17,10 +37,10 @@ async function authHeaders(user: User, json = false): Promise<HeadersInit> {
 async function parseApiResponse<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const msg =
-      (data as { error?: { message?: string } })?.error?.message ??
-      `Request failed (${res.status})`;
-    throw new Error(msg);
+    const errObj = (data as { error?: { code?: string; message?: string } })?.error;
+    const msg = errObj?.message ?? `Request failed (${res.status})`;
+    const code = errObj?.code ?? `HTTP_${res.status}`;
+    throw new ApiClientError(msg, res.status, code);
   }
   return data as T;
 }
@@ -205,6 +225,87 @@ export async function updateAdminUserStatus(
     method: 'PATCH',
     headers: await authHeaders(user, true),
     body: JSON.stringify({ disabled }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function fetchPasswordVault(
+  user: User,
+  params?: { limit?: number; cursor?: string | null }
+): Promise<{
+  configured: boolean;
+  config: PublicVaultConfig | null;
+  totalCount: number;
+  entries: PublicEncryptedPasswordEntry[];
+  nextCursor: string | null;
+}> {
+  const qs = new URLSearchParams();
+  if (typeof params?.limit === 'number') qs.set('limit', String(params.limit));
+  if (params?.cursor) qs.set('cursor', params.cursor);
+  const query = qs.toString();
+  const res = await fetch(`/api/passwords${query ? `?${query}` : ''}`, {
+    method: 'GET',
+    headers: await authHeaders(user),
+  });
+  return parseApiResponse(res);
+}
+
+export async function setupPasswordVault(
+  user: User,
+  config: PublicVaultConfig
+): Promise<{ configured: boolean; config: PublicVaultConfig }> {
+  const res = await fetch('/api/passwords/setup', {
+    method: 'POST',
+    headers: await authHeaders(user, true),
+    body: JSON.stringify(config),
+  });
+  return parseApiResponse(res);
+}
+
+export async function resetPasswordVault(
+  user: User,
+  forceRefreshToken = false
+): Promise<{ reset: boolean }> {
+  const res = await fetch('/api/passwords/reset', {
+    method: 'POST',
+    headers: await authHeaders(user, true, forceRefreshToken),
+    body: JSON.stringify({ confirmReset: true }),
+  });
+  return parseApiResponse(res);
+}
+
+export async function createEncryptedPasswordEntry(
+  user: User,
+  blob: { id: string; vaultId: string; iv: string; ciphertext: string; version: number }
+): Promise<{ entry: PublicEncryptedPasswordEntry }> {
+  const res = await fetch('/api/passwords', {
+    method: 'POST',
+    headers: await authHeaders(user, true),
+    body: JSON.stringify(blob),
+  });
+  return parseApiResponse(res);
+}
+
+export async function updateEncryptedPasswordEntry(
+  user: User,
+  id: string,
+  blob: { vaultId: string; iv: string; ciphertext: string; version: number }
+): Promise<{ entry: PublicEncryptedPasswordEntry }> {
+  const res = await fetch(`/api/passwords/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: await authHeaders(user, true),
+    body: JSON.stringify(blob),
+  });
+  return parseApiResponse(res);
+}
+
+export async function deleteEncryptedPasswordEntry(
+  user: User,
+  id: string
+): Promise<{ deleted: boolean; id: string }> {
+  const res = await fetch(`/api/passwords/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: await authHeaders(user),
   });
   return parseApiResponse(res);
 }

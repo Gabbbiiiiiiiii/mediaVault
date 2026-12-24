@@ -101,6 +101,119 @@ export const adminUpdateStatusSchema = z
   })
   .strict();
 
+export const MAX_PASSWORD_ENTRIES_PER_USER = 500;
+export const MAX_PASSWORD_PAGE_SIZE = 100;
+
+// Canonical RFC 4648 base64: rejects non-zero trailing padding bits before `=` or `==`
+const CANONICAL_BASE64_PATTERN =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=|[A-Za-z0-9+/][AQgw]==)?$/;
+
+function decodedBase64ByteLength(b64: string): number {
+  if (b64.length === 0 || b64.length % 4 !== 0 || !CANONICAL_BASE64_PATTERN.test(b64)) {
+    return -1;
+  }
+  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+  return (b64.length / 4) * 3 - padding;
+}
+
+const base64IvSchema = z
+  .string()
+  .min(16)
+  .max(32)
+  .refine((v) => decodedBase64ByteLength(v) === 12, {
+    message: 'IV must be a canonical 12-byte base64 nonce',
+  });
+
+const base64SaltSchema = z
+  .string()
+  .min(20)
+  .max(64)
+  .refine((v) => {
+    const len = decodedBase64ByteLength(v);
+    return len >= 16 && len <= 32;
+  }, {
+    message: 'Salt must be 16 to 32 bytes canonical base64',
+  });
+
+// Capped at 16,384 base64 chars (~12.2 KB ciphertext) so 100 paginated entries stay well below Vercel's 4.5 MB cap
+const base64CiphertextSchema = z
+  .string()
+  .min(24)
+  .max(16_384)
+  .refine((v) => decodedBase64ByteLength(v) >= 17, {
+    message: 'Invalid encrypted ciphertext payload',
+  });
+
+export const passwordVaultSetupSchema = z
+  .object({
+    vaultId: z.string().uuid(),
+    kdfSalt: base64SaltSchema,
+    kdfIterations: z.number().int().min(310_000).max(2_000_000),
+    verifierIv: base64IvSchema,
+    verifierCiphertext: z
+      .string()
+      .min(24)
+      .max(2048)
+      .refine((v) => decodedBase64ByteLength(v) >= 17, {
+        message: 'Invalid verifier ciphertext',
+      }),
+    version: z.literal(1),
+  })
+  .strict();
+
+export const passwordEntryCreateSchema = z
+  .object({
+    id: z.string().uuid(),
+    vaultId: z.string().uuid(),
+    iv: base64IvSchema,
+    ciphertext: base64CiphertextSchema,
+    version: z.literal(1),
+  })
+  .strict();
+
+export const passwordEntryUpdateSchema = z
+  .object({
+    vaultId: z.string().uuid(),
+    iv: base64IvSchema,
+    ciphertext: base64CiphertextSchema,
+    version: z.literal(1),
+  })
+  .strict();
+
+export const passwordVaultResetSchema = z
+  .object({
+    confirmReset: z.literal(true),
+  })
+  .strict();
+
+export const listPasswordsQuerySchema = z.object({
+  limit: z.coerce.number().int().min(0).max(MAX_PASSWORD_PAGE_SIZE).default(MAX_PASSWORD_PAGE_SIZE),
+  cursor: z.string().max(512).optional(),
+});
+
+export const passwordCursorSchema = z.object({
+  updatedAt: z.string().datetime(),
+  id: z.string().uuid(),
+});
+
+export type PasswordCursor = z.infer<typeof passwordCursorSchema>;
+
+export function encodePasswordCursor(payload: PasswordCursor): string {
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+export function decodePasswordCursor(raw: string): PasswordCursor | null {
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
+    const result = passwordCursorSchema.safeParse(parsed);
+    return result.success ? result.data : null;
+  } catch {
+    return null;
+  }
+}
+
+export const passwordEntryIdParamSchema = z.string().uuid();
+
 export const cursorPayloadSchema = z.union([
   z.object({
     sort: z.literal('newest'),

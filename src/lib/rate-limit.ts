@@ -10,7 +10,11 @@ export type RateLimitTier =
   | 'authMe'
   | 'adminPreAuth'
   | 'adminDenied'
-  | 'admin';
+  | 'admin'
+  | 'passwordPreAuth'
+  | 'passwordRead'
+  | 'passwordMutate'
+  | 'passwordReset';
 
 export interface RateLimitResult {
   allowed: boolean;
@@ -34,6 +38,10 @@ const TIER_CONFIGS: Record<RateLimitTier, TierConfig> = {
   adminPreAuth: { requests: 30, windowSeconds: 60 },
   adminDenied: { requests: 10, windowSeconds: 900 },
   admin: { requests: 60, windowSeconds: 60 },
+  passwordPreAuth: { requests: 120, windowSeconds: 60 },
+  passwordRead: { requests: 60, windowSeconds: 60 },
+  passwordMutate: { requests: 30, windowSeconds: 60 },
+  passwordReset: { requests: 5, windowSeconds: 900 },
 };
 
 const upstashLimiters = new Map<RateLimitTier, Ratelimit>();

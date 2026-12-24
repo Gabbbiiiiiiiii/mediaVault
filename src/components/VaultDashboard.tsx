@@ -1,5 +1,6 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { signOut, type User } from 'firebase/auth';
 import {
@@ -10,6 +11,7 @@ import {
   FolderOpen,
   HardDrive,
   Image as ImageIcon,
+  KeyRound,
   Lock,
   LogOut,
   RotateCcw,
@@ -30,10 +32,24 @@ import type { MediaAction } from '@/lib/validation';
 import { MediaPreviewModal } from './MediaPreviewModal';
 import { UploadDropzone } from './UploadDropzone';
 
+const PasswordVault = dynamic(
+  () => import('./PasswordVault').then((mod) => mod.PasswordVault),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="mx-auto max-w-5xl py-16 text-center text-sm text-slate-400">
+        Loading Password Vault…
+      </div>
+    ),
+  }
+);
+
 type VaultView = 'active' | 'archived' | 'deleted';
+type VaultSection = 'media' | 'passwords';
 type CategoryFilter = 'all' | 'image' | 'video' | 'file';
 
 export function VaultDashboard({ user }: { user: User }) {
+  const [section, setSection] = useState<VaultSection>('media');
   const [view, setView] = useState<VaultView>('active');
   const [category, setCategory] = useState<CategoryFilter>('all');
   const [sort, setSort] = useState<'newest' | 'largest'>('newest');
@@ -189,12 +205,13 @@ export function VaultDashboard({ user }: { user: User }) {
                 key={id}
                 type="button"
                 onClick={() => {
+                  setSection('media');
                   setSelectedIds(new Set());
                   setLoading(true);
                   setView(id);
                 }}
                 className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition ${
-                  view === id
+                  section === 'media' && view === id
                     ? 'bg-indigo-600/20 text-indigo-300 ring-1 ring-indigo-500/30'
                     : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
                 }`}
@@ -208,6 +225,29 @@ export function VaultDashboard({ user }: { user: User }) {
                 )}
               </button>
             ))}
+
+            <div className="pt-3">
+              <div className="mb-1.5 px-3 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                Credentials
+              </div>
+              <button
+                type="button"
+                onClick={() => setSection('passwords')}
+                className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition ${
+                  section === 'passwords'
+                    ? 'bg-emerald-600/20 text-emerald-300 ring-1 ring-emerald-500/35'
+                    : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <KeyRound className="h-4 w-4" />
+                  Passwords
+                </span>
+                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9px] text-emerald-300">
+                  E2EE
+                </span>
+              </button>
+            </div>
           </nav>
         </div>
 
@@ -247,6 +287,9 @@ export function VaultDashboard({ user }: { user: User }) {
 
       {/* Main Content */}
       <main className="flex-1 overflow-y-auto p-5 md:p-8">
+        {section === 'passwords' ? (
+          <PasswordVault key={user.uid} user={user} />
+        ) : (
         <div className="mx-auto max-w-6xl space-y-6">
           {/* Upload Dropzone (Library view) */}
           {view === 'active' && (
@@ -474,6 +517,7 @@ export function VaultDashboard({ user }: { user: User }) {
             )}
           </div>
         </div>
+        )}
       </main>
 
       {previewItem && (

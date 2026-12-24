@@ -39,11 +39,15 @@ export function apiError(
 
 /**
  * Resolves a trusted client IP from edge-pinned proxy headers only.
- * Never trusts spoofable raw X-Forwarded-For chains unless explicitly configured.
+ * On Vercel, `x-vercel-forwarded-for` and `x-real-ip` are edge-overwritten;
+ * `cf-connecting-ip` is ONLY trusted when explicitly configured behind Cloudflare
+ * (`TRUST_CF_IP_HEADER=true`) so callers hitting `.vercel.app` directly cannot spoof it.
  */
 export function getTrustedClientIp(req: NextRequest): string {
-  const cfIp = req.headers.get('cf-connecting-ip')?.trim();
-  if (cfIp) return cfIp;
+  if (process.env.TRUST_CF_IP_HEADER === 'true') {
+    const cfIp = req.headers.get('cf-connecting-ip')?.trim();
+    if (cfIp) return cfIp;
+  }
 
   const vercelIp = req.headers.get('x-vercel-forwarded-for')?.split(',')[0]?.trim();
   if (vercelIp) return vercelIp;
