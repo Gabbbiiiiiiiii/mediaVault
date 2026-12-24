@@ -52,7 +52,9 @@ const TIER_CONFIGS: Record<RateLimitTier, TierConfig> = {
   passwordRecoveryComplete: { requests: 10, windowSeconds: 900 },
 };
 
+let sharedRedis: Redis | null = null;
 const upstashLimiters = new Map<RateLimitTier, Ratelimit>();
+const upstashEphemeralCache = new Map<string, number>();
 const devBuckets = new Map<string, { count: number; resetAt: number }>();
 
 function getUpstashLimiter(tier: RateLimitTier): Ratelimit | null {
@@ -71,11 +73,14 @@ function getUpstashLimiter(tier: RateLimitTier): Ratelimit | null {
   let limiter = upstashLimiters.get(tier);
   if (!limiter) {
     const cfg = TIER_CONFIGS[tier];
-    const redis = new Redis({ url, token });
+    if (!sharedRedis) {
+      sharedRedis = new Redis({ url, token });
+    }
     limiter = new Ratelimit({
-      redis,
+      redis: sharedRedis,
       limiter: Ratelimit.slidingWindow(cfg.requests, `${cfg.windowSeconds} s`),
       prefix: `mediavault:rl:${tier}`,
+      ephemeralCache: upstashEphemeralCache,
       analytics: false,
     });
     upstashLimiters.set(tier, limiter);

@@ -348,48 +348,44 @@ export function createMediaRepo(db: VaultDatabase = getDb()): MediaRepository {
 
     async getQuotaSummary(userId) {
       const defaultQuota = getDefaultUserQuotaBytes();
-      const [quotaRow] = await db
-        .select()
-        .from(userQuotas)
-        .where(eq(userQuotas.userId, userId))
-        .limit(1);
+      // Run quota row lookup and combined (status, category) aggregation in parallel (1 RTT instead of 3)
+      const [quotaRows, groupedCounts] = await Promise.all([
+        db
+          .select()
+          .from(userQuotas)
+          .where(eq(userQuotas.userId, userId))
+          .limit(1),
+        db
+          .select({
+            status: mediaItems.status,
+            category: mediaItems.category,
+            count: sql<number>`COUNT(*)::int`,
+          })
+          .from(mediaItems)
+          .where(eq(mediaItems.userId, userId))
+          .groupBy(mediaItems.status, mediaItems.category),
+      ]);
 
-      const statusCounts = await db
-        .select({
-          status: mediaItems.status,
-          count: sql<number>`COUNT(*)::int`,
-        })
-        .from(mediaItems)
-        .where(eq(mediaItems.userId, userId))
-        .groupBy(mediaItems.status);
-
-      const categoryCounts = await db
-        .select({
-          category: mediaItems.category,
-          count: sql<number>`COUNT(*)::int`,
-        })
-        .from(mediaItems)
-        .where(and(eq(mediaItems.userId, userId), eq(mediaItems.status, 'active')))
-        .groupBy(mediaItems.category);
-
+      const quotaRow = quotaRows[0];
       const countsByStatus: Record<Exclude<MediaStatus, 'pending'>, number> = {
         active: 0,
         archived: 0,
         deleted: 0,
       };
-      for (const row of statusCounts) {
-        if (row.status !== 'pending') {
-          countsByStatus[row.status] = Number(row.count);
-        }
-      }
-
       const countsByCategory: Record<MediaCategory, number> = {
         image: 0,
         video: 0,
         file: 0,
       };
-      for (const row of categoryCounts) {
-        countsByCategory[row.category] = Number(row.count);
+
+      for (const row of groupedCounts) {
+        const count = Number(row.count);
+        if (row.status !== 'pending') {
+          countsByStatus[row.status] += count;
+        }
+        if (row.status === 'active') {
+          countsByCategory[row.category] += count;
+        }
       }
 
       return {

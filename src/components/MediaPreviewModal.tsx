@@ -5,20 +5,29 @@ import type { User } from 'firebase/auth';
 import {
   Archive,
   ArchiveRestore,
+  ChevronLeft,
+  ChevronRight,
   Download,
   FileText,
   RotateCcw,
   Trash2,
   X,
 } from 'lucide-react';
-import { getMediaAccessUrl } from '@/lib/api-client';
-import { formatBytes } from '@/lib/client-media';
+import {
+  getMediaAccessUrl,
+  peekCachedMediaAccessUrl,
+  prefetchMediaAccessUrl,
+} from '@/lib/api-client';
+import { formatBytes, formatDuration } from '@/lib/client-media';
 import type { PublicMediaItem } from '@/lib/media-handlers';
 import type { MediaAction } from '@/lib/validation';
 
 interface MediaPreviewModalProps {
   user: User;
   item: PublicMediaItem;
+  prevItem?: PublicMediaItem | null;
+  nextItem?: PublicMediaItem | null;
+  onNavigate?: (item: PublicMediaItem) => void;
   onClose: () => void;
   onAction: (id: string, action: MediaAction) => Promise<void>;
 }
@@ -26,45 +35,72 @@ interface MediaPreviewModalProps {
 export function MediaPreviewModal({
   user,
   item,
+  prevItem = null,
+  nextItem = null,
+  onNavigate,
   onClose,
   onAction,
 }: MediaPreviewModalProps) {
-  const [signedUrl, setSignedUrl] = useState<string | null>(null);
-  const [disposition, setDisposition] = useState<'inline' | 'attachment'>('attachment');
-  const [loading, setLoading] = useState(true);
+  // Capture initial cache hit once per mounted modal (keyed by item.id) so useEffect runs once
+  const [initialCached] = useState(() => peekCachedMediaAccessUrl(user, item.id, false));
+  const [signedUrl, setSignedUrl] = useState<string | null>(initialCached?.url ?? null);
+  const [disposition, setDisposition] = useState<'inline' | 'attachment'>(
+    initialCached?.disposition ?? 'attachment'
+  );
+  const [loading, setLoading] = useState(!initialCached);
+  const [fullImageLoaded, setFullImageLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     let active = true;
 
-    getMediaAccessUrl(user, item.id, false)
-      .then((res) => {
-        if (!active) return;
-        setSignedUrl(res.url);
-        setDisposition(res.disposition);
-        setError(null);
-      })
-      .catch((err) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : 'Failed to load media');
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+    if (!initialCached) {
+      getMediaAccessUrl(user, item.id, false)
+        .then((res) => {
+          if (!active) return;
+          setSignedUrl(res.url);
+          setDisposition(res.disposition);
+          setError(null);
+        })
+        .catch((err) => {
+          if (!active) return;
+          setError(err instanceof Error ? err.message : 'Failed to load media');
+        })
+        .finally(() => {
+          if (active) setLoading(false);
+        });
+    }
+
+    // Warm adjacent gallery items so Next/Prev arrows feel instant
+    if (nextItem) prefetchMediaAccessUrl(user, nextItem);
+    if (prevItem) prefetchMediaAccessUrl(user, prevItem);
 
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        onClose();
+      } else if (e.key === 'ArrowRight' && nextItem && onNavigate) {
+        e.preventDefault();
+        onNavigate(nextItem);
+      } else if (e.key === 'ArrowLeft' && prevItem && onNavigate) {
+        e.preventDefault();
+        onNavigate(prevItem);
+      }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => {
       active = false;
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [user, item.id, onClose]);
+  }, [user, item.id, initialCached, prevItem, nextItem, onNavigate, onClose]);
 
   async function handleDownload() {
     try {
+      // Non-media files already carry Content-Disposition: attachment on their cached URL
+      if (signedUrl && disposition === 'attachment') {
+        window.open(signedUrl, '_blank', 'noopener,noreferrer');
+        return;
+      }
       const res = await getMediaAccessUrl(user, item.id, true);
       window.open(res.url, '_blank', 'noopener,noreferrer');
     } catch (err) {
@@ -82,6 +118,8 @@ export function MediaPreviewModal({
     }
   }
 
+  const durationLabel = formatDuration(item.durationMs);
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
@@ -97,6 +135,7 @@ export function MediaPreviewModal({
             <p className="text-xs text-slate-400">
               {item.mimeType} · {formatBytes(item.fileSize)}
               {item.width && item.height ? ` · ${item.width}×${item.height}` : ''}
+              {durationLabel ? ` · ${durationLabel}` : ''}
             </p>
           </div>
           <button
@@ -109,26 +148,91 @@ export function MediaPreviewModal({
           </button>
         </div>
 
-        <div className="flex flex-1 items-center justify-center overflow-auto bg-[#07090d] p-6">
-          {loading ? (
-            <p className="text-sm text-slate-400">Generating private signed URL…</p>
-          ) : error ? (
+        <div className="relative flex flex-1 items-center justify-center overflow-auto bg-[#07090d] p-6">
+          {prevItem && onNavigate ? (
+            <button
+              type="button"
+              onClick={() => onNavigate(prevItem)}
+              aria-label="Previous item"
+              className="absolute left-3 top-1/2 z-10 -translate-y-1/2 rounded-full border border-slate-700/80 bg-black/65 p-2 text-slate-200 backdrop-blur-sm transition hover:border-indigo-400/50 hover:bg-black/85 hover:text-white"
+            >
+              <ChevronLeft className="h-5 w-5" />
+            </button>
+          ) : null}
+
+          {nextItem && onNavigate ? (
+            <button
+              type="button"
+              onClick={() => onNavigate(nextItem)}
+              aria-label="Next item"
+              className="absolute right-3 top-1/2 z-10 -translate-y-1/2 rounded-full border border-slate-700/80 bg-black/65 p-2 text-slate-200 backdrop-blur-sm transition hover:border-indigo-400/50 hover:bg-black/85 hover:text-white"
+            >
+              <ChevronRight className="h-5 w-5" />
+            </button>
+          ) : null}
+
+          {error ? (
             <p className="text-sm text-rose-400">{error}</p>
-          ) : signedUrl && disposition === 'inline' && item.category === 'image' ? (
-            /* eslint-disable-next-line @next/next/no-img-element */
-            <img
-              src={signedUrl}
-              alt={item.originalName}
-              className="max-h-[65vh] max-w-full rounded-lg object-contain"
-              referrerPolicy="no-referrer"
-            />
-          ) : signedUrl && disposition === 'inline' && item.category === 'video' ? (
-            <video
-              src={signedUrl}
-              controls
-              preload="metadata"
-              className="max-h-[65vh] max-w-full rounded-lg bg-black"
-            />
+          ) : item.category === 'image' ? (
+            <div className="relative flex min-h-[240px] w-full items-center justify-center">
+              {/* Instant cached thumbnail placeholder while full-res image fetches & decodes */}
+              {item.thumbnailUrl && !fullImageLoaded ? (
+                /* eslint-disable-next-line @next/next/no-img-element */
+                <img
+                  src={item.thumbnailUrl}
+                  alt={item.originalName}
+                  referrerPolicy="no-referrer"
+                  className="max-h-[65vh] max-w-full rounded-lg object-contain opacity-85 blur-[2px] transition"
+                />
+              ) : null}
+
+              {signedUrl && disposition === 'inline' ? (
+                /* eslint-disable-next-line @next/next/no-img-element */
+                <img
+                  src={signedUrl}
+                  alt={item.originalName}
+                  decoding="async"
+                  fetchPriority="high"
+                  referrerPolicy="no-referrer"
+                  onLoad={() => setFullImageLoaded(true)}
+                  className={`max-h-[65vh] max-w-full rounded-lg object-contain transition-opacity duration-200 ${
+                    fullImageLoaded
+                      ? 'opacity-100'
+                      : item.thumbnailUrl
+                        ? 'absolute inset-0 m-auto opacity-0'
+                        : 'opacity-100'
+                  }`}
+                />
+              ) : !item.thumbnailUrl && loading ? (
+                <p className="text-sm text-slate-400">Loading image…</p>
+              ) : null}
+            </div>
+          ) : item.category === 'video' ? (
+            signedUrl && disposition === 'inline' ? (
+              <video
+                src={signedUrl}
+                poster={item.thumbnailUrl ?? undefined}
+                controls
+                playsInline
+                preload="auto"
+                className="max-h-[65vh] max-w-full rounded-lg bg-black"
+              />
+            ) : (
+              <div className="relative flex min-h-[240px] w-full flex-col items-center justify-center gap-3">
+                {item.thumbnailUrl ? (
+                  /* eslint-disable-next-line @next/next/no-img-element */
+                  <img
+                    src={item.thumbnailUrl}
+                    alt={item.originalName}
+                    referrerPolicy="no-referrer"
+                    className="max-h-[55vh] max-w-full rounded-lg object-contain opacity-70"
+                  />
+                ) : null}
+                <p className="text-xs text-slate-400">Preparing private video stream…</p>
+              </div>
+            )
+          ) : loading ? (
+            <p className="text-sm text-slate-400">Preparing private download link…</p>
           ) : (
             <div className="flex flex-col items-center gap-3 py-12 text-center">
               <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-slate-900 text-indigo-400 ring-1 ring-slate-800">

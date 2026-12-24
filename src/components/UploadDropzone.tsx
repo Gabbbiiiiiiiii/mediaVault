@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { CheckCircle2, CloudUpload, XCircle } from 'lucide-react';
 import {
@@ -9,104 +9,148 @@ import {
   uploadDirectToR2,
 } from '@/lib/api-client';
 import { formatBytes, prepareFileForUpload } from '@/lib/client-media';
+import type { PublicMediaItem } from '@/lib/media-handlers';
 
 interface UploadTask {
   localId: string;
   name: string;
   size: number;
-  stage: 'preparing' | 'uploading' | 'verifying' | 'done' | 'error';
+  stage: 'queued' | 'preparing' | 'uploading' | 'verifying' | 'done' | 'error';
   progress: number;
   error?: string;
 }
 
 interface UploadDropzoneProps {
   user: User;
+  onItemUploaded?: (item: PublicMediaItem) => void;
   onUploadComplete: () => void;
 }
 
-export function UploadDropzone({ user, onUploadComplete }: UploadDropzoneProps) {
+const UPLOAD_CONCURRENCY = 3;
+
+export function UploadDropzone({
+  user,
+  onItemUploaded,
+  onUploadComplete,
+}: UploadDropzoneProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
   const [dragging, setDragging] = useState(false);
   const [tasks, setTasks] = useState<UploadTask[]>([]);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   function updateTask(localId: string, patch: Partial<UploadTask>) {
+    if (!mountedRef.current) return;
     setTasks((prev) => prev.map((t) => (t.localId === localId ? { ...t, ...patch } : t)));
+  }
+
+  async function uploadSingleFile(rawFile: File, task: UploadTask): Promise<boolean> {
+    try {
+      updateTask(task.localId, { stage: 'preparing', progress: 5 });
+
+      // 1. Hardware-accelerated thumbnail + smart compression (skips already-small files)
+      const prepared = await prepareFileForUpload(rawFile);
+      updateTask(task.localId, {
+        size: prepared.file.size,
+        stage: 'uploading',
+        progress: 12,
+      });
+
+      // 2. Request short-lived presigned PUT URL(s) from Next.js API
+      const ticket = await requestUploadUrl(user, {
+        fileName: prepared.file.name,
+        mimeType: prepared.mimeType,
+        fileSize: prepared.file.size,
+        width: prepared.width,
+        height: prepared.height,
+        durationMs: prepared.durationMs,
+        thumbSize: prepared.thumbBlob?.size,
+      });
+
+      // 3. Upload main file AND WebP thumbnail directly to private Cloudflare R2 IN PARALLEL
+      let uploadedThumb = false;
+      const mainUploadPromise = uploadDirectToR2(
+        ticket.uploadUrl,
+        prepared.file,
+        prepared.mimeType,
+        (pct) => {
+          updateTask(task.localId, {
+            progress: Math.min(90, Math.round(12 + pct * 0.78)),
+          });
+        }
+      );
+
+      const thumbUploadPromise =
+        ticket.thumbUploadUrl && prepared.thumbBlob
+          ? uploadDirectToR2(ticket.thumbUploadUrl, prepared.thumbBlob, 'image/webp')
+              .then(() => {
+                uploadedThumb = true;
+              })
+              .catch(() => {
+                // Non-fatal: main upload still completes even if optional thumbnail upload fails
+                uploadedThumb = false;
+              })
+          : Promise.resolve();
+
+      await Promise.all([mainUploadPromise, thumbUploadPromise]);
+
+      // 4. Trigger single-round-trip server-side R2 size & magic-byte verification -> active
+      updateTask(task.localId, { stage: 'verifying', progress: 95 });
+      const { item } = await completeUpload(user, {
+        mediaId: ticket.mediaId,
+        uploadedThumb,
+      });
+
+      updateTask(task.localId, { stage: 'done', progress: 100 });
+      if (mountedRef.current) {
+        onItemUploaded?.(item);
+      }
+      return true;
+    } catch (err) {
+      updateTask(task.localId, {
+        stage: 'error',
+        error: err instanceof Error ? err.message : 'Upload failed',
+      });
+      return false;
+    }
   }
 
   async function processFiles(fileList: FileList | File[]) {
     const files = Array.from(fileList);
     if (files.length === 0) return;
 
-    const initial: UploadTask[] = files.map((f) => ({
-      localId: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    const initial: UploadTask[] = files.map((f, idx) => ({
+      localId: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2)}`,
       name: f.name,
       size: f.size,
-      stage: 'preparing',
-      progress: 5,
+      stage: idx < UPLOAD_CONCURRENCY ? 'preparing' : 'queued',
+      progress: idx < UPLOAD_CONCURRENCY ? 5 : 0,
     }));
-    setTasks((prev) => [...initial, ...prev].slice(0, 12));
+    setTasks((prev) => [...initial, ...prev].slice(0, 16));
 
+    // Parallel worker pool (up to 3 concurrent direct-to-R2 uploads)
+    let cursor = 0;
     let anySucceeded = false;
 
-    for (let i = 0; i < files.length; i++) {
-      const rawFile = files[i]!;
-      const task = initial[i]!;
-      try {
-        // 1. Compress images locally & extract video poster frame
-        const prepared = await prepareFileForUpload(rawFile);
-        updateTask(task.localId, {
-          size: prepared.file.size,
-          stage: 'uploading',
-          progress: 15,
-        });
-
-        // 2. Request short-lived presigned PUT URL from Next.js API
-        const ticket = await requestUploadUrl(user, {
-          fileName: prepared.file.name,
-          mimeType: prepared.mimeType,
-          fileSize: prepared.file.size,
-          width: prepared.width,
-          height: prepared.height,
-          durationMs: prepared.durationMs,
-          thumbSize: prepared.thumbBlob?.size,
-        });
-
-        // 3. Upload file directly to private Cloudflare R2 bucket
-        await uploadDirectToR2(
-          ticket.uploadUrl,
-          prepared.file,
-          prepared.mimeType,
-          (pct) => {
-            updateTask(task.localId, {
-              progress: Math.min(90, Math.round(15 + pct * 0.75)),
-            });
-          }
-        );
-
-        let uploadedThumb = false;
-        if (ticket.thumbUploadUrl && prepared.thumbBlob) {
-          await uploadDirectToR2(ticket.thumbUploadUrl, prepared.thumbBlob, 'image/webp');
-          uploadedThumb = true;
-        }
-
-        // 4. Trigger server-side R2 size & magic-byte verification -> active
-        updateTask(task.localId, { stage: 'verifying', progress: 95 });
-        await completeUpload(user, {
-          mediaId: ticket.mediaId,
-          uploadedThumb,
-        });
-
-        updateTask(task.localId, { stage: 'done', progress: 100 });
-        anySucceeded = true;
-      } catch (err) {
-        updateTask(task.localId, {
-          stage: 'error',
-          error: err instanceof Error ? err.message : 'Upload failed',
-        });
+    const worker = async () => {
+      while (cursor < files.length) {
+        const index = cursor;
+        cursor += 1;
+        const ok = await uploadSingleFile(files[index]!, initial[index]!);
+        if (ok) anySucceeded = true;
       }
-    }
+    };
 
-    if (anySucceeded) {
+    const workerCount = Math.min(UPLOAD_CONCURRENCY, files.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+    if (anySucceeded && mountedRef.current) {
       onUploadComplete();
     }
   }
@@ -141,7 +185,7 @@ export function UploadDropzone({ user, onUploadComplete }: UploadDropzoneProps) 
           Drop images, videos, or files here — or click to browse
         </p>
         <p className="mt-1 text-xs text-slate-500">
-          Images compress locally before direct R2 upload · Magic bytes verified server-side
+          Parallel direct R2 uploads · Instant WebP thumbnails · Magic bytes verified server-side
         </p>
         <input
           ref={inputRef}
@@ -179,7 +223,7 @@ export function UploadDropzone({ user, onUploadComplete }: UploadDropzoneProps) 
                   {t.stage === 'error' && <XCircle className="h-3.5 w-3.5 text-rose-400" />}
                   {t.stage !== 'done' && t.stage !== 'error' && (
                     <span className="capitalize text-indigo-400">
-                      {t.stage} ({t.progress}%)
+                      {t.stage === 'queued' ? 'Queued' : `${t.stage} (${t.progress}%)`}
                     </span>
                   )}
                 </span>

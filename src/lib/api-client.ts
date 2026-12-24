@@ -107,22 +107,128 @@ export async function listMedia(
   return parseApiResponse(res);
 }
 
-export async function getMediaAccessUrl(
-  user: User,
-  mediaId: string,
-  download = false
-): Promise<{
+export interface MediaAccessUrlResult {
   url: string;
   expiresInSeconds: number;
   disposition: 'inline' | 'attachment';
   mimeType: string;
-}> {
+}
+
+const SIGNED_URL_CACHE_MAX = 200;
+const SIGNED_URL_SAFETY_MARGIN_MS = 120_000; // Refresh 2 min before R2 600s expiry
+const mediaUrlCache = new Map<string, { data: MediaAccessUrlResult; expiresAt: number }>();
+const mediaUrlInFlight = new Map<string, Promise<MediaAccessUrlResult>>();
+const preloadedImageUrls = new Set<string>();
+
+function mediaUrlCacheKey(uid: string, mediaId: string, download: boolean): string {
+  return `${uid}:${mediaId}:${download ? 'dl' : 'view'}`;
+}
+
+function getCachedMediaUrl(key: string): MediaAccessUrlResult | null {
+  const entry = mediaUrlCache.get(key);
+  if (!entry) return null;
+  if (Date.now() >= entry.expiresAt) {
+    mediaUrlCache.delete(key);
+    return null;
+  }
+  return entry.data;
+}
+
+function setCachedMediaUrl(key: string, data: MediaAccessUrlResult): void {
+  if (mediaUrlCache.size >= SIGNED_URL_CACHE_MAX) {
+    const oldestKey = mediaUrlCache.keys().next().value;
+    if (oldestKey) mediaUrlCache.delete(oldestKey);
+  }
+  const ttlMs = Math.max(30_000, data.expiresInSeconds * 1000 - SIGNED_URL_SAFETY_MARGIN_MS);
+  mediaUrlCache.set(key, { data, expiresAt: Date.now() + ttlMs });
+}
+
+export function invalidateMediaUrlCache(mediaId: string): void {
+  const marker = `:${mediaId}:`;
+  for (const key of mediaUrlCache.keys()) {
+    if (key.includes(marker)) mediaUrlCache.delete(key);
+  }
+}
+
+export function clearMediaUrlCache(): void {
+  mediaUrlCache.clear();
+  mediaUrlInFlight.clear();
+  preloadedImageUrls.clear();
+}
+
+export function peekCachedMediaAccessUrl(
+  user: User,
+  mediaId: string,
+  download = false
+): MediaAccessUrlResult | null {
+  return getCachedMediaUrl(mediaUrlCacheKey(user.uid, mediaId, download));
+}
+
+export async function getMediaAccessUrl(
+  user: User,
+  mediaId: string,
+  download = false
+): Promise<MediaAccessUrlResult> {
+  const key = mediaUrlCacheKey(user.uid, mediaId, download);
+  const cached = getCachedMediaUrl(key);
+  if (cached) return cached;
+
+  const existing = mediaUrlInFlight.get(key);
+  if (existing) return existing;
+
   const suffix = download ? '?download=1' : '';
-  const res = await fetch(`/api/media/${encodeURIComponent(mediaId)}/url${suffix}`, {
-    method: 'GET',
-    headers: await authHeaders(user),
-  });
-  return parseApiResponse(res);
+  const promise = (async () => {
+    const res = await fetch(`/api/media/${encodeURIComponent(mediaId)}/url${suffix}`, {
+      method: 'GET',
+      headers: await authHeaders(user),
+    });
+    const data = await parseApiResponse<MediaAccessUrlResult>(res);
+    setCachedMediaUrl(key, data);
+    // For non-media files, preview URL already has attachment disposition — also satisfy download lookups
+    if (!download && data.disposition === 'attachment') {
+      setCachedMediaUrl(mediaUrlCacheKey(user.uid, mediaId, true), data);
+    }
+    return data;
+  })();
+
+  mediaUrlInFlight.set(key, promise);
+  try {
+    return await promise;
+  } finally {
+    mediaUrlInFlight.delete(key);
+  }
+}
+
+/**
+ * Silently warms the signed URL cache (and browser image cache for raster images) on hover
+ * or adjacent gallery navigation so opening/flipping items feels instantaneous.
+ */
+export function prefetchMediaAccessUrl(
+  user: User,
+  item: Pick<PublicMediaItem, 'id' | 'category'>
+): void {
+  void getMediaAccessUrl(user, item.id, false)
+    .then((res) => {
+      if (
+        item.category === 'image' &&
+        res.disposition === 'inline' &&
+        typeof window !== 'undefined' &&
+        !preloadedImageUrls.has(res.url)
+      ) {
+        if (preloadedImageUrls.size >= 60) {
+          const oldest = preloadedImageUrls.values().next().value;
+          if (oldest) preloadedImageUrls.delete(oldest);
+        }
+        preloadedImageUrls.add(res.url);
+        const img = new window.Image();
+        img.referrerPolicy = 'no-referrer';
+        img.decoding = 'async';
+        img.src = res.url;
+      }
+    })
+    .catch(() => {
+      // Best-effort prefetch; errors surface only on explicit user view
+    });
 }
 
 export async function mutateMediaItem(

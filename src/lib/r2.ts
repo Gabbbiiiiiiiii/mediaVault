@@ -25,6 +25,14 @@ export interface R2Storage {
   }): Promise<string>;
   headObject(key: string): Promise<{ contentLength: number; contentType: string | null } | null>;
   readObjectHeadBytes(key: string, maxBytes?: number): Promise<Uint8Array>;
+  /**
+   * Single-round-trip ranged GET that returns BOTH exact total object size (from Content-Range)
+   * and leading magic bytes, cutting R2 verification calls in half.
+   */
+  readObjectHeadWithSize?(
+    key: string,
+    maxBytes?: number
+  ): Promise<{ contentLength: number; bytes: Uint8Array } | null>;
   deleteObjects(keys: string[]): Promise<void>;
 }
 
@@ -96,7 +104,8 @@ export function getR2Storage(): R2Storage {
         Key: key,
         ResponseContentDisposition: `${dispositionType}; filename="${safeName}"; filename*=UTF-8''${encodedName}`,
         ResponseContentType: responseContentType,
-        ResponseCacheControl: 'private, max-age=300',
+        // Match signed URL TTL while strictly private so shared CDNs never cache user media
+        ResponseCacheControl: `private, max-age=${Math.min(600, Math.max(60, expiresIn))}`,
       });
       return getSignedUrl(getS3Client(), command, { expiresIn });
     },
@@ -130,6 +139,47 @@ export function getR2Storage(): R2Storage {
       );
       if (!res.Body) return new Uint8Array();
       return res.Body.transformToByteArray();
+    },
+
+    async readObjectHeadWithSize(key, maxBytes = 4096) {
+      const { bucket } = getR2Config();
+      try {
+        const res = await getS3Client().send(
+          new GetObjectCommand({
+            Bucket: bucket,
+            Key: key,
+            Range: `bytes=0-${Math.max(0, maxBytes - 1)}`,
+          })
+        );
+        const bytes = res.Body ? await res.Body.transformToByteArray() : new Uint8Array();
+        let contentLength = -1;
+        // Parse total length from "bytes 0-4095/123456"
+        if (typeof res.ContentRange === 'string') {
+          const slashIdx = res.ContentRange.lastIndexOf('/');
+          if (slashIdx !== -1) {
+            const parsed = Number(res.ContentRange.slice(slashIdx + 1));
+            if (Number.isSafeInteger(parsed) && parsed >= 0) {
+              contentLength = parsed;
+            }
+          }
+        }
+        if (contentLength < 0) {
+          // If the server returned the full object without 206 Content-Range, fall back safely
+          const head = await this.headObject(key);
+          if (!head) return null;
+          contentLength = head.contentLength;
+        }
+        return { contentLength, bytes };
+      } catch (err: unknown) {
+        const statusCode = (err as { $metadata?: { httpStatusCode?: number } })?.$metadata
+          ?.httpStatusCode;
+        if (statusCode === 404) return null;
+        // HTTP 416 Range Not Satisfiable on bytes=0-... indicates a 0-byte object
+        if (statusCode === 416) {
+          return { contentLength: 0, bytes: new Uint8Array() };
+        }
+        throw err;
+      }
     },
 
     async deleteObjects(keys) {

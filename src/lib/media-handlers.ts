@@ -208,22 +208,22 @@ export async function handleUploadUrl(
       hasClientThumb: Boolean(thumbSize),
     });
 
-    const uploadUrl = await deps.r2.createPresignedPutUrl({
-      key: pending.r2Key,
-      contentType: mimeType,
-      contentLength: fileSize,
-      expiresIn: 300,
-    });
-
-    let thumbUploadUrl: string | null = null;
-    if (thumbSize && pending.thumbR2Key) {
-      thumbUploadUrl = await deps.r2.createPresignedPutUrl({
-        key: pending.thumbR2Key,
-        contentType: 'image/webp',
-        contentLength: thumbSize,
+    const [uploadUrl, thumbUploadUrl] = await Promise.all([
+      deps.r2.createPresignedPutUrl({
+        key: pending.r2Key,
+        contentType: mimeType,
+        contentLength: fileSize,
         expiresIn: 300,
-      });
-    }
+      }),
+      thumbSize && pending.thumbR2Key
+        ? deps.r2.createPresignedPutUrl({
+            key: pending.thumbR2Key,
+            contentType: 'image/webp',
+            contentLength: thumbSize,
+            expiresIn: 300,
+          })
+        : Promise.resolve<string | null>(null),
+    ]);
 
     return privateJson(
       {
@@ -264,9 +264,34 @@ export async function handleCompleteUpload(
       return apiError(404, 'NOT_FOUND', 'Pending upload not found');
     }
 
-    // 1. Confirm object landed in R2 and exact size matches reserved quota
-    const head = await deps.r2.headObject(item.r2Key);
-    if (!head || head.contentLength <= 0 || head.contentLength !== item.fileSize) {
+    // Helper: uses single-request ranged GET + Content-Range when available (1 R2 RTT instead of 2)
+    const inspectR2Object = async (
+      key: string,
+      maxBytes: number
+    ): Promise<{ contentLength: number; bytes: Uint8Array } | null> => {
+      if (deps.r2.readObjectHeadWithSize) {
+        return deps.r2.readObjectHeadWithSize(key, maxBytes);
+      }
+      const head = await deps.r2.headObject(key);
+      if (!head) return null;
+      if (head.contentLength <= 0) {
+        return { contentLength: head.contentLength, bytes: new Uint8Array() };
+      }
+      const bytes = await deps.r2.readObjectHeadBytes(key, maxBytes);
+      return { contentLength: head.contentLength, bytes };
+    };
+
+    // 1 & 2. Verify main file AND optional client thumbnail in parallel (1 round-trip instead of 4!)
+    const shouldCheckThumb = Boolean(parsed.data.uploadedThumb && item.thumbR2Key);
+    const [mainObj, thumbObj] = await Promise.all([
+      inspectR2Object(item.r2Key, 4096),
+      shouldCheckThumb && item.thumbR2Key
+        ? inspectR2Object(item.thumbR2Key, 2048).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    // Confirm main object landed in R2 and exact size matches reserved quota
+    if (!mainObj || mainObj.contentLength <= 0 || mainObj.contentLength !== item.fileSize) {
       const toDelete = [item.r2Key, ...(item.thumbR2Key ? [item.thumbR2Key] : [])];
       await deps.r2.deleteObjects(toDelete).catch(() => undefined);
       await deps.repo.abortPendingUpload(gate.user.uid, item.id);
@@ -277,9 +302,8 @@ export async function handleCompleteUpload(
       );
     }
 
-    // 2. Inspect actual leading magic bytes from R2 (never trust extension or declared Content-Type)
-    const headBytes = await deps.r2.readObjectHeadBytes(item.r2Key, 4096);
-    const magic = verifyFileMagicBytes(headBytes, item.mimeType);
+    // Inspect actual leading magic bytes from R2 (never trust extension or declared Content-Type)
+    const magic = verifyFileMagicBytes(mainObj.bytes, item.mimeType);
     if (!magic.valid || !magic.verifiedMime) {
       const toDelete = [item.r2Key, ...(item.thumbR2Key ? [item.thumbR2Key] : [])];
       await deps.r2.deleteObjects(toDelete).catch(() => undefined);
@@ -291,18 +315,18 @@ export async function handleCompleteUpload(
       );
     }
 
-    // 3. Verify optional client-generated WebP thumbnail bytes if uploaded
+    // 3. Validate optional client-generated WebP thumbnail bytes
     let verifiedThumbKey: string | null = null;
-    if (parsed.data.uploadedThumb && item.thumbR2Key) {
-      const thumbHead = await deps.r2.headObject(item.thumbR2Key);
-      if (thumbHead && thumbHead.contentLength > 0 && thumbHead.contentLength <= 2_097_152) {
-        const thumbBytes = await deps.r2.readObjectHeadBytes(item.thumbR2Key, 2048);
-        const thumbMagic = verifyFileMagicBytes(thumbBytes, 'image/webp');
+    if (shouldCheckThumb && item.thumbR2Key && thumbObj) {
+      if (thumbObj.contentLength > 0 && thumbObj.contentLength <= 2_097_152) {
+        const thumbMagic = verifyFileMagicBytes(thumbObj.bytes, 'image/webp');
         if (thumbMagic.valid) {
           verifiedThumbKey = item.thumbR2Key;
         } else {
           await deps.r2.deleteObjects([item.thumbR2Key]).catch(() => undefined);
         }
+      } else {
+        await deps.r2.deleteObjects([item.thumbR2Key]).catch(() => undefined);
       }
     }
 
@@ -328,7 +352,27 @@ export async function handleCompleteUpload(
       });
     }
 
-    return privateJson({ item: serializeMediaItem(activated) });
+    // 5. Mint immediate thumbnailUrl so the client can prepend the uploaded item without a full grid refetch
+    let thumbnailUrl: string | null = null;
+    if (activated.thumbR2Key) {
+      thumbnailUrl = await deps.r2.createPresignedGetUrl({
+        key: activated.thumbR2Key,
+        fileName: `${activated.id}.webp`,
+        verifiedMime: 'image/webp',
+        forceAttachment: false,
+        expiresIn: 600,
+      });
+    } else if (activated.category === 'image' && isSafeInlineMime(magic.verifiedMime)) {
+      thumbnailUrl = await deps.r2.createPresignedGetUrl({
+        key: activated.r2Key,
+        fileName: activated.originalName,
+        verifiedMime: magic.verifiedMime,
+        forceAttachment: false,
+        expiresIn: 600,
+      });
+    }
+
+    return privateJson({ item: serializeMediaItem(activated, thumbnailUrl) });
   } catch (err) {
     return handleUnexpectedError(err);
   }

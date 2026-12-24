@@ -1,7 +1,7 @@
 'use client';
 
 import dynamic from 'next/dynamic';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { signOut, type User } from 'firebase/auth';
 import {
   Archive,
@@ -14,17 +14,21 @@ import {
   KeyRound,
   Lock,
   LogOut,
+  Play,
   RotateCcw,
   Square,
   Trash2,
 } from 'lucide-react';
 import {
+  clearMediaUrlCache,
   fetchQuotaSummary,
+  invalidateMediaUrlCache,
   listMedia,
   mutateMediaBatch,
   mutateMediaItem,
+  prefetchMediaAccessUrl,
 } from '@/lib/api-client';
-import { formatBytes } from '@/lib/client-media';
+import { formatBytes, formatDuration } from '@/lib/client-media';
 import { getFirebaseClientAuth } from '@/lib/firebase-client';
 import type { PublicMediaItem } from '@/lib/media-handlers';
 import type { QuotaSummary } from '@/lib/media-repo';
@@ -48,6 +52,18 @@ type VaultView = 'active' | 'archived' | 'deleted';
 type VaultSection = 'media' | 'passwords';
 type CategoryFilter = 'all' | 'image' | 'video' | 'file';
 
+interface CachedMediaPage {
+  items: PublicMediaItem[];
+  nextCursor: string | null;
+  fetchedAt: number;
+}
+
+const INITIAL_PAGE_SIZE = 24;
+const NEXT_PAGE_SIZE = 36;
+// Thumbnail presigned URLs are valid 600s; reuse cached grid views up to 7 min with background refresh
+const VIEW_CACHE_MAX_AGE_MS = 420_000;
+const HOVER_PREFETCH_DELAY_MS = 120;
+
 export function VaultDashboard({ user }: { user: User }) {
   const [section, setSection] = useState<VaultSection>('media');
   const [view, setView] = useState<VaultView>('active');
@@ -61,7 +77,12 @@ export function VaultDashboard({ user }: { user: User }) {
   const [quota, setQuota] = useState<QuotaSummary | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [previewItem, setPreviewItem] = useState<PublicMediaItem | null>(null);
+
   const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const viewCacheRef = useRef<Map<string, CachedMediaPage>>(new Map());
+  const hoverTimerRef = useRef<number | null>(null);
+
+  const currentCacheKey = `${user.uid}:${view}:${category}:${sort}`;
 
   const loadQuota = useCallback(async () => {
     try {
@@ -73,9 +94,9 @@ export function VaultDashboard({ user }: { user: User }) {
   }, [user]);
 
   const loadPage = useCallback(
-    async (cursorToLoad: string | null, append: boolean) => {
+    async (cursorToLoad: string | null, append: boolean, silent = false) => {
       if (append) setLoadingMore(true);
-      else setLoading(true);
+      else if (!silent) setLoading(true);
       setError(null);
 
       try {
@@ -84,9 +105,19 @@ export function VaultDashboard({ user }: { user: User }) {
           category: category === 'all' ? undefined : category,
           sort,
           cursor: cursorToLoad,
-          limit: 50,
+          limit: append ? NEXT_PAGE_SIZE : INITIAL_PAGE_SIZE,
         });
-        setItems((prev) => (append ? [...prev, ...res.items] : res.items));
+        setItems((prev) => {
+          const nextItems = append ? [...prev, ...res.items] : res.items;
+          if (!append) {
+            viewCacheRef.current.set(currentCacheKey, {
+              items: nextItems,
+              nextCursor: res.nextCursor,
+              fetchedAt: Date.now(),
+            });
+          }
+          return nextItems;
+        });
         setNextCursor(res.nextCursor);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Failed to load vault items');
@@ -95,11 +126,24 @@ export function VaultDashboard({ user }: { user: User }) {
         setLoadingMore(false);
       }
     },
-    [user, view, category, sort]
+    [user, view, category, sort, currentCacheKey]
   );
+
+  const applyCachedViewOrLoading = useCallback((nextKey: string) => {
+    const cached = viewCacheRef.current.get(nextKey);
+    if (cached && Date.now() - cached.fetchedAt < VIEW_CACHE_MAX_AGE_MS) {
+      setItems(cached.items);
+      setNextCursor(cached.nextCursor);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
+    const cached = viewCacheRef.current.get(currentCacheKey);
+    const hasFreshCache = Boolean(cached && Date.now() - cached.fetchedAt < VIEW_CACHE_MAX_AGE_MS);
 
     Promise.all([
       listMedia(user, {
@@ -107,12 +151,17 @@ export function VaultDashboard({ user }: { user: User }) {
         category: category === 'all' ? undefined : category,
         sort,
         cursor: null,
-        limit: 50,
+        limit: INITIAL_PAGE_SIZE,
       }),
       fetchQuotaSummary(user).catch(() => null),
     ])
       .then(([pageRes, quotaRes]) => {
         if (cancelled) return;
+        viewCacheRef.current.set(currentCacheKey, {
+          items: pageRes.items,
+          nextCursor: pageRes.nextCursor,
+          fetchedAt: Date.now(),
+        });
         setItems(pageRes.items);
         setNextCursor(pageRes.nextCursor);
         if (quotaRes) setQuota(quotaRes);
@@ -120,7 +169,9 @@ export function VaultDashboard({ user }: { user: User }) {
       })
       .catch((err) => {
         if (cancelled) return;
-        setError(err instanceof Error ? err.message : 'Failed to load vault items');
+        if (!hasFreshCache) {
+          setError(err instanceof Error ? err.message : 'Failed to load vault items');
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -129,9 +180,19 @@ export function VaultDashboard({ user }: { user: User }) {
     return () => {
       cancelled = true;
     };
-  }, [user, view, category, sort]);
+  }, [user, view, category, sort, currentCacheKey]);
 
-  // Cursor-based infinite scroll sentinel
+  // Clear hover prefetch timer on unmount
+  useEffect(() => {
+    return () => {
+      if (hoverTimerRef.current !== null) {
+        window.clearTimeout(hoverTimerRef.current);
+        hoverTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Cursor-based infinite scroll sentinel (preloads 500px ahead so scrolling feels seamless)
   useEffect(() => {
     const el = sentinelRef.current;
     if (!el || !nextCursor || loading || loadingMore) return;
@@ -142,27 +203,103 @@ export function VaultDashboard({ user }: { user: User }) {
           void loadPage(nextCursor, true);
         }
       },
-      { rootMargin: '250px' }
+      { rootMargin: '500px' }
     );
     observer.observe(el);
     return () => observer.disconnect();
   }, [nextCursor, loading, loadingMore, loadPage]);
 
-  async function refreshAll() {
+  const schedulePrefetch = useCallback(
+    (item: PublicMediaItem) => {
+      if (hoverTimerRef.current !== null) {
+        window.clearTimeout(hoverTimerRef.current);
+      }
+      hoverTimerRef.current = window.setTimeout(() => {
+        hoverTimerRef.current = null;
+        prefetchMediaAccessUrl(user, item);
+      }, HOVER_PREFETCH_DELAY_MS);
+    },
+    [user]
+  );
+
+  const cancelScheduledPrefetch = useCallback(() => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  }, []);
+
+  // Immediately insert each completed upload into the live grid without waiting for a full refetch
+  const handleItemUploaded = useCallback(
+    (uploaded: PublicMediaItem) => {
+      // Invalidate other cached views so Archive/category counts stay fresh
+      viewCacheRef.current.clear();
+
+      setQuota((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          usedBytes: prev.usedBytes + uploaded.fileSize,
+          countsByStatus: {
+            ...prev.countsByStatus,
+            active: prev.countsByStatus.active + 1,
+          },
+          countsByCategory: {
+            ...prev.countsByCategory,
+            [uploaded.category]: prev.countsByCategory[uploaded.category] + 1,
+          },
+        };
+      });
+
+      const matchesCurrentView =
+        view === 'active' && (category === 'all' || category === uploaded.category);
+      if (!matchesCurrentView) return;
+
+      setItems((prev) => {
+        if (prev.some((it) => it.id === uploaded.id)) return prev;
+        const next =
+          sort === 'largest'
+            ? [...prev, uploaded].sort((a, b) => b.fileSize - a.fileSize)
+            : [uploaded, ...prev];
+        viewCacheRef.current.set(currentCacheKey, {
+          items: next,
+          nextCursor,
+          fetchedAt: Date.now(),
+        });
+        return next;
+      });
+    },
+    [view, category, sort, currentCacheKey, nextCursor]
+  );
+
+  async function refreshAll(silent = false) {
     setSelectedIds(new Set());
-    await Promise.all([loadPage(null, false), loadQuota()]);
+    viewCacheRef.current.clear();
+    await Promise.all([loadPage(null, false, silent), loadQuota()]);
   }
 
   async function handleSingleAction(id: string, action: MediaAction) {
     await mutateMediaItem(user, id, action);
-    await refreshAll();
+    if (action === 'permanent_delete') {
+      invalidateMediaUrlCache(id);
+    }
+    await refreshAll(true);
   }
 
   async function handleBatchAction(action: MediaAction) {
     const ids = Array.from(selectedIds);
     if (ids.length === 0) return;
     await mutateMediaBatch(user, ids, action);
-    await refreshAll();
+    if (action === 'permanent_delete') {
+      for (const id of ids) invalidateMediaUrlCache(id);
+    }
+    await refreshAll(true);
+  }
+
+  function handleSignOut() {
+    clearMediaUrlCache();
+    viewCacheRef.current.clear();
+    void signOut(getFirebaseClientAuth());
   }
 
   function toggleSelect(id: string) {
@@ -173,6 +310,14 @@ export function VaultDashboard({ user }: { user: User }) {
       return next;
     });
   }
+
+  const previewIndex = useMemo(
+    () => (previewItem ? items.findIndex((it) => it.id === previewItem.id) : -1),
+    [items, previewItem]
+  );
+  const prevPreviewItem = previewIndex > 0 ? (items[previewIndex - 1] ?? null) : null;
+  const nextPreviewItem =
+    previewIndex >= 0 && previewIndex < items.length - 1 ? (items[previewIndex + 1] ?? null) : null;
 
   const usedPct = quota
     ? Math.min(100, Math.round((quota.usedBytes / Math.max(1, quota.quotaBytes)) * 100))
@@ -207,7 +352,7 @@ export function VaultDashboard({ user }: { user: User }) {
                 onClick={() => {
                   setSection('media');
                   setSelectedIds(new Set());
-                  setLoading(true);
+                  applyCachedViewOrLoading(`${user.uid}:${id}:${category}:${sort}`);
                   setView(id);
                 }}
                 className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition ${
@@ -276,7 +421,7 @@ export function VaultDashboard({ user }: { user: User }) {
 
           <button
             type="button"
-            onClick={() => void signOut(getFirebaseClientAuth())}
+            onClick={handleSignOut}
             className="flex w-full items-center justify-center gap-2 rounded-lg border border-slate-800 px-3 py-2 text-xs font-medium text-slate-400 transition hover:bg-slate-900 hover:text-slate-200"
           >
             <LogOut className="h-3.5 w-3.5" />
@@ -293,7 +438,11 @@ export function VaultDashboard({ user }: { user: User }) {
         <div className="mx-auto max-w-6xl space-y-6">
           {/* Upload Dropzone (Library view) */}
           {view === 'active' && (
-            <UploadDropzone user={user} onUploadComplete={() => void refreshAll()} />
+            <UploadDropzone
+              user={user}
+              onItemUploaded={handleItemUploaded}
+              onUploadComplete={() => void loadQuota()}
+            />
           )}
 
           {/* Filter & Batch Toolbar */}
@@ -312,7 +461,7 @@ export function VaultDashboard({ user }: { user: User }) {
                   type="button"
                   onClick={() => {
                     setSelectedIds(new Set());
-                    setLoading(true);
+                    applyCachedViewOrLoading(`${user.uid}:${view}:${tab.id}:${sort}`);
                     setCategory(tab.id);
                   }}
                   className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
@@ -382,9 +531,10 @@ export function VaultDashboard({ user }: { user: User }) {
                 aria-label="Sort media"
                 value={sort}
                 onChange={(e) => {
+                  const nextSort = e.target.value as 'newest' | 'largest';
                   setSelectedIds(new Set());
-                  setLoading(true);
-                  setSort(e.target.value as 'newest' | 'largest');
+                  applyCachedViewOrLoading(`${user.uid}:${view}:${category}:${nextSort}`);
+                  setSort(nextSort);
                 }}
                 className="rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 outline-none focus:border-indigo-500"
               >
@@ -428,12 +578,18 @@ export function VaultDashboard({ user }: { user: User }) {
             </div>
           ) : (
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
-              {items.map((item) => {
+              {items.map((item, idx) => {
                 const isSelected = selectedIds.has(item.id);
+                const isAboveFold = idx < 8;
+                const durationLabel = formatDuration(item.durationMs);
+
                 return (
                   <div
                     key={item.id}
-                    className={`group relative overflow-hidden rounded-xl border bg-slate-900/60 transition ${
+                    onMouseEnter={() => schedulePrefetch(item)}
+                    onMouseLeave={cancelScheduledPrefetch}
+                    onFocus={() => schedulePrefetch(item)}
+                    className={`group relative overflow-hidden rounded-xl border bg-slate-900/60 transition [content-visibility:auto] [contain-intrinsic-size:240px_280px] ${
                       isSelected
                         ? 'border-indigo-500 ring-2 ring-indigo-500/40'
                         : 'border-slate-800 hover:border-slate-700'
@@ -462,14 +618,16 @@ export function VaultDashboard({ user }: { user: User }) {
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') setPreviewItem(item);
                       }}
-                      className="aspect-square w-full cursor-pointer overflow-hidden bg-slate-950"
+                      className="relative aspect-square w-full cursor-pointer overflow-hidden bg-slate-950"
                     >
                       {item.thumbnailUrl ? (
                         /* eslint-disable-next-line @next/next/no-img-element */
                         <img
                           src={item.thumbnailUrl}
                           alt={item.originalName}
-                          loading="lazy"
+                          loading={isAboveFold ? 'eager' : 'lazy'}
+                          fetchPriority={isAboveFold ? 'high' : 'auto'}
+                          decoding="async"
                           referrerPolicy="no-referrer"
                           className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
                         />
@@ -487,6 +645,13 @@ export function VaultDashboard({ user }: { user: User }) {
                           </span>
                         </div>
                       )}
+
+                      {item.category === 'video' ? (
+                        <div className="pointer-events-none absolute bottom-2 right-2 flex items-center gap-1 rounded-md bg-black/75 px-1.5 py-0.5 text-[10px] font-medium text-white backdrop-blur-sm">
+                          <Play className="h-2.5 w-2.5 fill-current" />
+                          <span>{durationLabel ?? 'Video'}</span>
+                        </div>
+                      ) : null}
                     </div>
 
                     <div className="p-2.5">
@@ -525,6 +690,9 @@ export function VaultDashboard({ user }: { user: User }) {
           key={previewItem.id}
           user={user}
           item={previewItem}
+          prevItem={prevPreviewItem}
+          nextItem={nextPreviewItem}
+          onNavigate={(next) => setPreviewItem(next)}
           onClose={() => setPreviewItem(null)}
           onAction={handleSingleAction}
         />

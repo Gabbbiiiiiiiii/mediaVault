@@ -20,6 +20,9 @@ import { checkRateLimit, resetDevRateLimits } from '../rate-limit';
 import { decodeCursor, encodeCursor } from '../validation';
 
 const JPEG_BYTES = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+const WEBP_BYTES = new Uint8Array([
+  0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+]);
 const PDF_BYTES = new TextEncoder().encode('%PDF-1.7\n1 0 obj\n<<>>\nendobj');
 const SVG_SPOOF_BYTES = new TextEncoder().encode('<svg onload="alert(1)"></svg>');
 
@@ -227,6 +230,11 @@ function createInMemoryHarness(quotaBytes = 10_000) {
     async readObjectHeadBytes(key, maxBytes = 4096) {
       const obj = r2Objects.get(key);
       return obj ? obj.bytes.subarray(0, maxBytes) : new Uint8Array();
+    },
+    async readObjectHeadWithSize(key, maxBytes = 4096) {
+      const obj = r2Objects.get(key);
+      if (!obj) return null;
+      return { contentLength: obj.bytes.length, bytes: obj.bytes.subarray(0, maxBytes) };
     },
     async deleteObjects(keys) {
       for (const k of keys) {
@@ -526,5 +534,81 @@ describe('MediaVault API security controls', () => {
       (process.env as Record<string, string | undefined>).NODE_ENV = prevEnv;
       if (prevUrl) process.env.UPSTASH_REDIS_REST_URL = prevUrl;
     }
+  });
+
+  it('verifies single-round-trip upload completion with parallel WebP thumbnail and immediate thumbnailUrl', async () => {
+    const { deps, rows, r2Objects, deletedR2Keys } = createInMemoryHarness(100_000);
+
+    const req1 = new NextRequest('http://localhost:3000/api/media/upload-url', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fileName: 'photo.jpg',
+        mimeType: 'image/jpeg',
+        fileSize: JPEG_BYTES.length,
+        thumbSize: WEBP_BYTES.length,
+      }),
+    });
+    const res1 = await handleUploadUrl(req1, deps);
+    expect(res1.status).toBe(201);
+    const ticket = (await res1.json()) as {
+      mediaId: string;
+      uploadUrl: string;
+      thumbUploadUrl: string | null;
+    };
+    expect(ticket.thumbUploadUrl).toBeTruthy();
+
+    const row = rows.get(ticket.mediaId)!;
+    expect(row.thumbR2Key).toBeTruthy();
+    r2Objects.set(row.r2Key, { bytes: JPEG_BYTES, contentType: 'image/jpeg' });
+    r2Objects.set(row.thumbR2Key!, { bytes: WEBP_BYTES, contentType: 'image/webp' });
+
+    const res2 = await handleCompleteUpload(
+      new NextRequest('http://localhost:3000/api/media/complete', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mediaId: ticket.mediaId, uploadedThumb: true }),
+      }),
+      deps
+    );
+    expect(res2.status).toBe(200);
+    const completed = (await res2.json()) as {
+      item: { hasThumbnail: boolean; thumbnailUrl: string | null };
+    };
+    expect(completed.item.hasThumbnail).toBe(true);
+    expect(completed.item.thumbnailUrl).toContain(encodeURIComponent(row.thumbR2Key!));
+
+    // Spoofed thumbnail uploaded alongside valid image: rejects & deletes bad thumb while activating main image safely
+    const req3 = new NextRequest('http://localhost:3000/api/media/upload-url', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fileName: 'photo2.jpg',
+        mimeType: 'image/jpeg',
+        fileSize: JPEG_BYTES.length,
+        thumbSize: SVG_SPOOF_BYTES.length,
+      }),
+    });
+    const res3 = await handleUploadUrl(req3, deps);
+    const ticket2 = (await res3.json()) as { mediaId: string };
+    const row2 = rows.get(ticket2.mediaId)!;
+    r2Objects.set(row2.r2Key, { bytes: JPEG_BYTES, contentType: 'image/jpeg' });
+    r2Objects.set(row2.thumbR2Key!, { bytes: SVG_SPOOF_BYTES, contentType: 'image/webp' });
+
+    const res4 = await handleCompleteUpload(
+      new NextRequest('http://localhost:3000/api/media/complete', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${TOKEN_A}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mediaId: ticket2.mediaId, uploadedThumb: true }),
+      }),
+      deps
+    );
+    expect(res4.status).toBe(200);
+    const completed2 = (await res4.json()) as {
+      item: { hasThumbnail: boolean; thumbnailUrl: string | null };
+    };
+    expect(completed2.item.hasThumbnail).toBe(false);
+    expect(deletedR2Keys).toContain(row2.thumbR2Key!);
+    expect(completed2.item.thumbnailUrl).toContain(encodeURIComponent(row2.r2Key));
   });
 });

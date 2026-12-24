@@ -16,6 +16,16 @@ const jetbrainsMono = JetBrains_Mono({
   display: 'swap',
 });
 
+const r2PreconnectOrigin = (() => {
+  const endpoint = process.env.R2_ENDPOINT;
+  if (!endpoint) return null;
+  try {
+    return new URL(endpoint).origin;
+  } catch {
+    return null;
+  }
+})();
+
 export const metadata: Metadata = {
   title: 'MediaVault — Private Cloud Media Storage',
   description:
@@ -29,6 +39,14 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" className={`dark ${plusJakarta.variable} ${jetbrainsMono.variable}`}>
+      <head>
+        {r2PreconnectOrigin ? (
+          <>
+            <link rel="preconnect" href={r2PreconnectOrigin} crossOrigin="anonymous" />
+            <link rel="dns-prefetch" href={r2PreconnectOrigin} />
+          </>
+        ) : null}
+      </head>
       <body className="min-h-screen bg-[#06080f] font-sans text-slate-100 antialiased selection:bg-indigo-500/30 selection:text-indigo-100">
         {children}
       </body>
