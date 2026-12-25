@@ -9,8 +9,9 @@ import {
   signInWithPopup,
   type User,
 } from 'firebase/auth';
-import { LogOut, RefreshCw, ShieldAlert } from 'lucide-react';
+import { Loader2, LogOut, RefreshCw, ShieldAlert } from 'lucide-react';
 import { AuthGate } from '@/components/AuthGate';
+import { BrandLogo } from '@/components/BrandLogo';
 import { usePwa } from '@/components/PwaProvider';
 import { verifyUserSession } from '@/lib/api-client';
 import {
@@ -225,8 +226,12 @@ export default function HomePage() {
 
   if (!ready || (user && roleState === 'checking')) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#06080f] text-sm text-slate-400">
-        {user ? 'Verifying vault access…' : 'Loading private vault…'}
+      <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[#06080f] px-6 text-center text-sm text-slate-400">
+        <BrandLogo variant="vault" size="md" />
+        <div className="flex items-center gap-2 text-slate-300">
+          <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
+          <span>{user ? 'Verifying vault access…' : 'Loading private vault…'}</span>
+        </div>
       </div>
     );
   }

@@ -1,6 +1,6 @@
 /// <reference lib="webworker" />
 
-const CACHE_VERSION = 'v2';
+const CACHE_VERSION = 'v3';
 const SHELL_CACHE = `mediavault-shell-${CACHE_VERSION}`;
 const STATIC_CACHE = `mediavault-static-${CACHE_VERSION}`;
 const ASSET_CACHE = `mediavault-asset-${CACHE_VERSION}`;

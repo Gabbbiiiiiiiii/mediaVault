@@ -47,6 +47,13 @@ import {
 } from '../password-repo';
 import type { R2Storage } from '../r2';
 import { resetDevRateLimits } from '../rate-limit';
+import {
+  computeUploadCapacity,
+  DEFAULT_QUOTA_FALLBACK_BYTES,
+  MAX_FILES_PER_BATCH_OFFLINE,
+  MAX_FILES_PER_BATCH_ONLINE,
+  planUploadBatch,
+} from '../upload-capacity';
 import { bytesToBase64 } from '../vault-crypto';
 
 const JPEG_BYTES = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
@@ -751,5 +758,56 @@ describe('Password Vault Offline Outbox Compaction, Overlay, Conflict & Epoch Pr
     );
     expect(validDel.status).toBe(200);
     expect(entries.has(entryId)).toBe(false);
+  });
+});
+
+describe('Storage Quota Capacity Estimator & Safe Batch Planner', () => {
+  it('computes remaining storage and estimated photo/video/file counts for a 10 GB quota', () => {
+    const cap = computeUploadCapacity({
+      usedBytes: 2_000_000_000,
+      quotaBytes: DEFAULT_QUOTA_FALLBACK_BYTES,
+      queuedOfflineBytes: 500_000_000,
+    });
+    expect(cap.effectiveUsedBytes).toBe(2_500_000_000);
+    expect(cap.remainingBytes).toBe(DEFAULT_QUOTA_FALLBACK_BYTES - 2_500_000_000);
+    expect(cap.isFull).toBe(false);
+    expect(cap.isAlmostFull).toBe(false);
+    expect(cap.estimatedPhotos).toBeGreaterThan(3_000);
+    expect(cap.estimatedVideos).toBeGreaterThan(150);
+    expect(cap.estimatedFiles).toBeGreaterThan(1_500);
+
+    const fullCap = computeUploadCapacity({
+      usedBytes: DEFAULT_QUOTA_FALLBACK_BYTES,
+      quotaBytes: DEFAULT_QUOTA_FALLBACK_BYTES,
+    });
+    expect(fullCap.isFull).toBe(true);
+    expect(fullCap.remainingBytes).toBe(0);
+    expect(fullCap.estimatedPhotos).toBe(0);
+  });
+
+  it('caps massive 6,000-image selections to safe batch limits and flags quota overruns', () => {
+    const sixThousandImages = Array.from({ length: 6_000 }, () => ({ size: 3_000_000 })); // 18 GB total
+    const onlinePlan = planUploadBatch(sixThousandImages, {
+      remainingBytes: DEFAULT_QUOTA_FALLBACK_BYTES,
+      isOnline: true,
+    });
+    expect(onlinePlan.exceedsBatchCap).toBe(true);
+    expect(onlinePlan.acceptedFiles).toHaveLength(MAX_FILES_PER_BATCH_ONLINE);
+    expect(onlinePlan.skippedForBatchCap).toBe(6_000 - MAX_FILES_PER_BATCH_ONLINE);
+    expect(onlinePlan.exceedsRemainingQuota).toBe(true);
+    expect(onlinePlan.quotaBlockedAll).toBe(false);
+
+    const offlinePlan = planUploadBatch(sixThousandImages, {
+      remainingBytes: DEFAULT_QUOTA_FALLBACK_BYTES,
+      isOnline: false,
+    });
+    expect(offlinePlan.acceptedFiles).toHaveLength(MAX_FILES_PER_BATCH_OFFLINE);
+
+    const blockedPlan = planUploadBatch(sixThousandImages, {
+      remainingBytes: 0,
+      isOnline: true,
+    });
+    expect(blockedPlan.quotaBlockedAll).toBe(true);
+    expect(blockedPlan.acceptedFiles).toHaveLength(0);
   });
 });

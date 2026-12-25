@@ -778,6 +778,20 @@ export function VaultDashboard({
         </button>
 
         <div className="flex items-center gap-1.5">
+          {quota ? (
+            <span
+              className={`rounded-lg border px-2 py-1 font-mono text-[10px] font-medium ${
+                usedPct >= 95
+                  ? 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                  : usedPct >= 80
+                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+                    : 'border-slate-800 bg-slate-900/80 text-slate-300'
+              }`}
+            >
+              {formatBytes(quota.usedBytes + (offlineStats?.queuedUploadBytes ?? 0))} /{' '}
+              {formatBytes(quota.quotaBytes)}
+            </span>
+          ) : null}
           {!isInstalled ? (
             <button
               type="button"
@@ -1018,11 +1032,13 @@ export function VaultDashboard({
           </SectionErrorBoundary>
         ) : (
           <div className="mx-auto max-w-6xl space-y-6">
-            {/* Upload Dropzone (Library view — works both online AND offline!) */}
+            {/* Upload Dropzone (Library view — includes 10 GB capacity indicator + live upload progress) */}
             {view === 'active' && (
               <UploadDropzone
                 user={user}
                 isOnline={effectivelyOnline}
+                quota={quota}
+                queuedOfflineBytes={offlineStats?.queuedUploadBytes ?? 0}
                 onItemUploaded={handleItemUploaded}
                 onOfflineItemQueued={() => void refreshLocalOfflineState()}
                 onUploadComplete={() => {
