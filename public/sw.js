@@ -1,6 +1,6 @@
 /// <reference lib="webworker" />
 
-const CACHE_VERSION = 'v1';
+const CACHE_VERSION = 'v2';
 const SHELL_CACHE = `mediavault-shell-${CACHE_VERSION}`;
 const STATIC_CACHE = `mediavault-static-${CACHE_VERSION}`;
 const ASSET_CACHE = `mediavault-asset-${CACHE_VERSION}`;
@@ -78,12 +78,61 @@ async function fetchWithTimeout(request, timeoutMs) {
   }
 }
 
+/**
+ * Caches same-origin `/_next/static/*` JS/CSS chunks into STATIC_CACHE so even a
+ * brand-new first visit (loaded before SW took control) works 100% offline immediately.
+ */
+async function warmStaticUrls(rawUrls) {
+  if (!Array.isArray(rawUrls) || rawUrls.length === 0) return;
+  const staticCache = await caches.open(STATIC_CACHE);
+  const uniquePaths = new Set();
+
+  for (const raw of rawUrls) {
+    if (typeof raw !== 'string') continue;
+    try {
+      const parsed = new URL(raw, self.location.origin);
+      if (parsed.origin !== self.location.origin) continue;
+      if (!parsed.pathname.startsWith('/_next/static/')) continue;
+      uniquePaths.add(parsed.href);
+    } catch {
+      // Ignore malformed URLs
+    }
+  }
+
+  await Promise.allSettled(
+    Array.from(uniquePaths).map(async (href) => {
+      try {
+        const req = new Request(href, { credentials: 'same-origin' });
+        const existing = await staticCache.match(req);
+        if (existing) return;
+        const res = await fetch(req);
+        if (isCacheableBasicResponse(res)) {
+          await staticCache.put(req, res);
+        }
+      } catch {
+        // Non-fatal
+      }
+    })
+  );
+}
+
 async function warmRootShell() {
   try {
     const cache = await caches.open(SHELL_CACHE);
     const res = await fetch(new Request('/', { cache: 'no-cache' }));
     if (isCacheableBasicResponse(res)) {
+      const htmlCopy = res.clone();
       await cache.put('/', res.clone());
+      // Extract and precache every /_next/static/* JS/CSS asset referenced by the root HTML shell
+      try {
+        const html = await htmlCopy.text();
+        const matches = html.match(/\/_next\/static\/[^"'\s<>)]+/g);
+        if (matches && matches.length > 0) {
+          await warmStaticUrls(matches);
+        }
+      } catch {
+        // Non-fatal
+      }
     }
   } catch {
     // Offline or transient failure during warm-up is non-fatal
@@ -138,7 +187,21 @@ self.addEventListener('message', (event) => {
   if (data.type === 'SKIP_WAITING') {
     void self.skipWaiting();
   } else if (data.type === 'WARM_SHELL') {
-    event.waitUntil(warmRootShell());
+    event.waitUntil(
+      (async () => {
+        const senderId = event.source && 'id' in event.source ? event.source.id : '';
+        if (await isAdminClient(senderId)) return;
+        await warmRootShell();
+      })()
+    );
+  } else if (data.type === 'WARM_ASSETS' && Array.isArray(data.urls)) {
+    event.waitUntil(
+      (async () => {
+        const senderId = event.source && 'id' in event.source ? event.source.id : '';
+        if (await isAdminClient(senderId)) return;
+        await warmStaticUrls(data.urls);
+      })()
+    );
   }
 });
 
@@ -212,11 +275,15 @@ self.addEventListener('fetch', (event) => {
         const cache = await caches.open(STATIC_CACHE);
         const cached = await cache.match(request);
         if (cached) return cached;
-        const networkRes = await fetch(request);
-        if (isCacheableBasicResponse(networkRes)) {
-          await cache.put(request, networkRes.clone());
+        try {
+          const networkRes = await fetch(request);
+          if (isCacheableBasicResponse(networkRes)) {
+            await cache.put(request, networkRes.clone());
+          }
+          return networkRes;
+        } catch {
+          return new Response('', { status: 503, statusText: 'Offline' });
         }
-        return networkRes;
       })()
     );
     return;

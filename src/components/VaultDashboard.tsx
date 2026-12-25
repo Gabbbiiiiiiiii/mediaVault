@@ -1,6 +1,5 @@
 'use client';
 
-import dynamic from 'next/dynamic';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
@@ -73,19 +72,9 @@ import {
 import { useBlobObjectUrl } from '@/lib/use-blob-url';
 import type { MediaAction } from '@/lib/validation';
 import { MediaPreviewModal } from './MediaPreviewModal';
+import { PasswordVault } from './PasswordVault';
+import { SectionErrorBoundary } from './SectionErrorBoundary';
 import { UploadDropzone } from './UploadDropzone';
-
-const PasswordVault = dynamic(
-  () => import('./PasswordVault').then((mod) => mod.PasswordVault),
-  {
-    ssr: false,
-    loading: () => (
-      <div className="mx-auto max-w-5xl py-16 text-center text-sm text-slate-400">
-        Loading Password Vault…
-      </div>
-    ),
-  }
-);
 
 type VaultView = 'active' | 'archived' | 'deleted';
 type VaultSection = 'media' | 'passwords';
@@ -158,7 +147,7 @@ export function VaultDashboard({
   isOfflineSession = false,
   onOnlineVerified,
 }: VaultDashboardProps) {
-  const { isOnline, isInstalled, openInstallModal } = usePwa();
+  const { isOnline, isInstalled, openInstallModal, warmLoadedAssets } = usePwa();
 
   const [section, setSection] = useState<VaultSection>(() => {
     if (typeof window !== 'undefined') {
@@ -210,14 +199,16 @@ export function VaultDashboard({
     await refreshPendingSyncCounts(user.uid);
   }, [user.uid]);
 
-  // Post-auth chunk warming so switching to PasswordVault offline never hits ChunkLoadError
+  // Cache all loaded /_next/static/* chunks (including VaultDashboard + PasswordVault) into the SW
+  // immediately after verified standard-user mount so even a first-visit offline reload works seamlessly.
   useEffect(() => {
     if (!isOnline) return;
+    warmLoadedAssets();
     const timer = window.setTimeout(() => {
-      void import('./PasswordVault').catch(() => undefined);
-    }, 800);
+      warmLoadedAssets();
+    }, 1_000);
     return () => window.clearTimeout(timer);
-  }, [isOnline]);
+  }, [isOnline, warmLoadedAssets]);
 
   // Initial local offline state & cross-tab subscriptions
   useEffect(() => {
@@ -1013,12 +1004,18 @@ export function VaultDashboard({
         </div>
 
         {section === 'passwords' ? (
-          <PasswordVault
-            key={user.uid}
-            user={user}
-            isOnline={effectivelyOnline}
-            onTriggerSync={() => void triggerSync(true)}
-          />
+          <SectionErrorBoundary
+            title="Unable to display Password Vault"
+            fallbackActionLabel="Back to Library"
+            onFallbackAction={() => setSection('media')}
+          >
+            <PasswordVault
+              key={user.uid}
+              user={user}
+              isOnline={effectivelyOnline}
+              onTriggerSync={() => void triggerSync(true)}
+            />
+          </SectionErrorBoundary>
         ) : (
           <div className="mx-auto max-w-6xl space-y-6">
             {/* Upload Dropzone (Library view — works both online AND offline!) */}

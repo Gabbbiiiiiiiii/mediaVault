@@ -32,6 +32,7 @@ export interface PwaContextValue {
   promptInstall: () => Promise<'accepted' | 'dismissed' | 'unavailable'>;
   applyUpdate: () => void;
   warmServiceWorkerShell: () => void;
+  warmLoadedAssets: () => void;
 }
 
 const PwaContext = createContext<PwaContextValue>({
@@ -47,6 +48,7 @@ const PwaContext = createContext<PwaContextValue>({
   promptInstall: async () => 'unavailable',
   applyUpdate: () => {},
   warmServiceWorkerShell: () => {},
+  warmLoadedAssets: () => {},
 });
 
 export function usePwa(): PwaContextValue {
@@ -200,6 +202,47 @@ export function PwaProvider({ children }: { children: ReactNode }) {
     waitingWorker.postMessage({ type: 'SKIP_WAITING' });
   }, [waitingWorker]);
 
+  const warmLoadedAssets = useCallback(() => {
+    if (typeof window === 'undefined' || typeof navigator === 'undefined') return;
+    if (!('serviceWorker' in navigator) || !navigator.onLine) return;
+    const isAdminPath =
+      window.location.pathname === '/admin' || window.location.pathname.startsWith('/admin/');
+    if (isAdminPath) return;
+
+    const urls = new Set<string>();
+    const origin = window.location.origin;
+    const collect = (raw: string | null | undefined) => {
+      if (!raw) return;
+      try {
+        const parsed = new URL(raw, origin);
+        if (parsed.origin === origin && parsed.pathname.startsWith('/_next/static/')) {
+          urls.add(parsed.href);
+        }
+      } catch {
+        // Ignore invalid URLs
+      }
+    };
+
+    document.querySelectorAll('script[src]').forEach((el) => collect(el.getAttribute('src')));
+    document
+      .querySelectorAll('link[rel="stylesheet"][href], link[rel="preload"][href]')
+      .forEach((el) => collect(el.getAttribute('href')));
+
+    if (typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function') {
+      for (const entry of performance.getEntriesByType('resource')) {
+        collect(entry.name);
+      }
+    }
+
+    if (urls.size === 0) return;
+    void navigator.serviceWorker.ready
+      .then((reg) => {
+        const target = navigator.serviceWorker.controller ?? reg.active;
+        target?.postMessage({ type: 'WARM_ASSETS', urls: Array.from(urls) });
+      })
+      .catch(() => undefined);
+  }, []);
+
   const warmServiceWorkerShell = useCallback(() => {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
     void navigator.serviceWorker.ready
@@ -208,7 +251,8 @@ export function PwaProvider({ children }: { children: ReactNode }) {
         target?.postMessage({ type: 'WARM_SHELL' });
       })
       .catch(() => undefined);
-  }, []);
+    warmLoadedAssets();
+  }, [warmLoadedAssets]);
 
   const openInstallModal = useCallback(() => setInstallModalOpen(true), []);
   const closeInstallModal = useCallback(() => setInstallModalOpen(false), []);
@@ -226,6 +270,7 @@ export function PwaProvider({ children }: { children: ReactNode }) {
     promptInstall,
     applyUpdate,
     warmServiceWorkerShell,
+    warmLoadedAssets,
   };
 
   return (
