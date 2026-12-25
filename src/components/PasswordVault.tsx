@@ -7,6 +7,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  CloudOff,
   Copy,
   Edit3,
   ExternalLink,
@@ -33,6 +34,7 @@ import {
   fetchPasswordRecoveryMeta,
   fetchPasswordVault,
   initPasswordVaultSetup,
+  isLikelyNetworkError,
   resetPasswordVault,
   setupPasswordVaultV2,
   submitPasswordRecoveryChallenge,
@@ -45,6 +47,24 @@ import type {
   PublicRecoveryMeta,
   PublicVaultConfig,
 } from '@/lib/password-handlers';
+import type { OfflinePasswordOutboxRecord } from '@/lib/offline-db';
+import {
+  applyOnlinePasswordMutationToCache,
+  clearOfflinePasswordVaultForUser,
+  discardPasswordOutboxItem,
+  enqueueOfflinePasswordMutation,
+  getMergedOfflinePasswordVault,
+  listPasswordOutbox,
+  mergeEncryptedVaultWithOutbox,
+  readOfflinePasswordVaultCache,
+  saveEncryptedPasswordVaultSnapshot,
+  syncPasswordOutbox,
+} from '@/lib/offline-passwords';
+import {
+  classifyAuthFailure,
+  signOutAndWipeAll,
+  subscribeOfflineBroadcast,
+} from '@/lib/offline-session';
 import {
   base64ToBytes,
   createVaultAccountId,
@@ -77,6 +97,7 @@ interface DecryptedPasswordItem extends PasswordEntryPayload {
   accounts: VaultAccountCredential[];
   createdAt: string;
   updatedAt: string;
+  serverIv?: string;
   decryptionError?: boolean;
 }
 
@@ -229,12 +250,29 @@ async function reauthWithGoogle(user: User): Promise<void> {
   await reauthenticateWithPopup(user, provider);
 }
 
-export function PasswordVault({ user }: { user: User }) {
+export interface PasswordVaultProps {
+  user: User;
+  isOnline?: boolean;
+  onTriggerSync?: () => void;
+}
+
+export function PasswordVault({
+  user,
+  isOnline = true,
+  onTriggerSync,
+}: PasswordVaultProps) {
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
   const [configured, setConfigured] = useState(false);
   const [config, setConfig] = useState<PublicVaultConfig | null>(null);
   const [totalEntryCount, setTotalEntryCount] = useState(0);
+  const [hasOfflineCache, setHasOfflineCache] = useState(false);
+  const [outboxMap, setOutboxMap] = useState<Map<string, OfflinePasswordOutboxRecord>>(
+    () => new Map()
+  );
+  const [conflictOps, setConflictOps] = useState<OfflinePasswordOutboxRecord[]>([]);
+  const [failedOps, setFailedOps] = useState<OfflinePasswordOutboxRecord[]>([]);
+  const [resolvingConflictId, setResolvingConflictId] = useState<string | null>(null);
 
   // Strictly in-memory non-extractable AES-256-GCM key (DEK for v2, derived key for legacy v1)
   const [vaultKey, setVaultKey] = useState<CryptoKey | null>(null);
@@ -466,10 +504,66 @@ export function PasswordVault({ user }: { user: User }) {
     [attemptClearSecretClipboard, clearRecoveryForms, closeSettingsModal]
   );
 
+  const refreshOutboxAndCacheState = useCallback(async () => {
+    const [cache, outbox] = await Promise.all([
+      readOfflinePasswordVaultCache(user.uid),
+      listPasswordOutbox(user.uid),
+    ]);
+    if (!mountedRef.current) return { cache, outbox };
+    setHasOfflineCache(Boolean(cache && cache.configured));
+    const map = new Map<string, OfflinePasswordOutboxRecord>();
+    const conflicts: OfflinePasswordOutboxRecord[] = [];
+    const failed: OfflinePasswordOutboxRecord[] = [];
+    for (const op of outbox) {
+      map.set(op.entryId, op);
+      if (op.syncStatus === 'conflict') conflicts.push(op);
+      else if (op.syncStatus === 'failed') failed.push(op);
+    }
+    setOutboxMap(map);
+    setConflictOps(conflicts);
+    setFailedOps(failed);
+    return { cache, outbox };
+  }, [user.uid]);
+
   const loadMetadata = useCallback(async () => {
     setLoading(true);
     setLoadFailed(false);
     setError(null);
+
+    const loadFromOfflineFallback = async (fallbackErr?: unknown) => {
+      const merged = await getMergedOfflinePasswordVault(user.uid);
+      if (!mountedRef.current) return;
+      setOutboxMap(merged.outboxByEntryId);
+      setConflictOps(merged.conflictOps);
+      setFailedOps(merged.failedOps);
+      setHasOfflineCache(Boolean(merged.configured && merged.config));
+      if (merged.configured && merged.config) {
+        setConfigured(true);
+        setConfig(merged.config);
+        setTotalEntryCount(merged.totalCount);
+        setLoadFailed(false);
+        setError(null);
+      } else {
+        setLoadFailed(true);
+        setError(
+          !isOnline || isLikelyNetworkError(fallbackErr)
+            ? 'You are offline and your Password Vault is not cached on this device yet. Connect once and unlock your Password Vault to enable offline access.'
+            : fallbackErr instanceof Error
+              ? fallbackErr.message
+              : 'Failed to load encrypted password vault'
+        );
+      }
+    };
+
+    if (!isOnline) {
+      try {
+        await loadFromOfflineFallback();
+      } finally {
+        if (mountedRef.current) setLoading(false);
+      }
+      return;
+    }
+
     try {
       const res = await fetchPasswordVault(user, { limit: 0 });
       if (!mountedRef.current) return;
@@ -477,35 +571,33 @@ export function PasswordVault({ user }: { user: User }) {
       setConfig(res.config);
       setTotalEntryCount(res.totalCount);
       setLoadFailed(false);
+      await refreshOutboxAndCacheState();
     } catch (err) {
       if (!mountedRef.current) return;
-      setLoadFailed(true);
-      setError(err instanceof Error ? err.message : 'Failed to load encrypted password vault');
+      if (classifyAuthFailure(err) === 'hard_auth_rejected') {
+        await signOutAndWipeAll('Your session expired or was revoked.');
+        return;
+      }
+      if (isLikelyNetworkError(err)) {
+        await loadFromOfflineFallback(err);
+      } else {
+        setLoadFailed(true);
+        setError(err instanceof Error ? err.message : 'Failed to load encrypted password vault');
+      }
     } finally {
       if (mountedRef.current) setLoading(false);
     }
-  }, [user]);
+  }, [user, isOnline, refreshOutboxAndCacheState]);
 
   useEffect(() => {
     mountedRef.current = true;
     let cancelled = false;
-    fetchPasswordVault(user, { limit: 0 })
-      .then((res) => {
-        if (cancelled || !mountedRef.current) return;
-        setConfigured(res.configured);
-        setConfig(res.config);
-        setTotalEntryCount(res.totalCount);
-        setLoadFailed(false);
-        setError(null);
-      })
-      .catch((err) => {
-        if (cancelled || !mountedRef.current) return;
-        setLoadFailed(true);
-        setError(err instanceof Error ? err.message : 'Failed to load encrypted password vault');
-      })
-      .finally(() => {
-        if (!cancelled && mountedRef.current) setLoading(false);
-      });
+
+    void Promise.resolve().then(() => {
+      if (!cancelled && mountedRef.current) {
+        void loadMetadata();
+      }
+    });
 
     return () => {
       cancelled = true;
@@ -528,7 +620,86 @@ export function PasswordVault({ user }: { user: User }) {
         }
       }
     };
-  }, [user]);
+  }, [loadMetadata]);
+
+  const decryptAll = useCallback(
+    async (
+      key: CryptoKey,
+      vaultId: string,
+      rawEntries: PublicEncryptedPasswordEntry[],
+      serverIvById?: Map<string, string>
+    ): Promise<DecryptedPasswordItem[]> => {
+      return Promise.all(
+        rawEntries.map(async (entry) => {
+          try {
+            const payload = await decryptPasswordEntry(key, { userId: user.uid, vaultId }, entry);
+            const accounts = getEntryAccounts(payload);
+            return {
+              id: entry.id,
+              ...payload,
+              accounts,
+              createdAt: entry.createdAt,
+              updatedAt: entry.updatedAt,
+              serverIv: serverIvById?.get(entry.id) ?? entry.iv,
+            };
+          } catch {
+            return {
+              id: entry.id,
+              title: 'Encrypted entry (decryption failed)',
+              website: '',
+              username: '',
+              password: '',
+              notes: '',
+              category: 'other' as PasswordCategory,
+              accounts: [{ id: 'error', label: '', username: '', password: '', notes: '' }],
+              createdAt: entry.createdAt,
+              updatedAt: entry.updatedAt,
+              serverIv: serverIvById?.get(entry.id) ?? entry.iv,
+              decryptionError: true,
+            };
+          }
+        })
+      );
+    },
+    [user.uid]
+  );
+
+  // Synchronous cross-tab lock on sign-out/revocation AND live offline outbox updates
+  useEffect(() => {
+    return subscribeOfflineBroadcast((msg) => {
+      if (msg.type === 'LOCK_AND_WIPE') {
+        lockVault(msg.reason ?? 'Password Vault locked.');
+        return;
+      }
+      if (msg.type === 'PASSWORD_OFFLINE_UPDATED' && msg.userId === user.uid) {
+        void (async () => {
+          const [cache, outbox] = await Promise.all([
+            readOfflinePasswordVaultCache(user.uid),
+            listPasswordOutbox(user.uid),
+          ]);
+          const merged = mergeEncryptedVaultWithOutbox(cache, outbox);
+          if (!mountedRef.current) return;
+          setHasOfflineCache(Boolean(merged.configured && merged.config));
+          setOutboxMap(merged.outboxByEntryId);
+          setConflictOps(merged.conflictOps);
+          setFailedOps(merged.failedOps);
+
+          // If unlocked in this tab and vault epoch still matches, refresh decrypted view from merged cache
+          if (vaultKey && config && merged.configured && merged.config?.vaultId === config.vaultId) {
+            const epoch = lockEpochRef.current;
+            const serverIvById = new Map<string, string>();
+            for (const e of cache?.entries ?? []) {
+              serverIvById.set(e.id, e.iv);
+            }
+            const decrypted = await decryptAll(vaultKey, config.vaultId, merged.entries, serverIvById);
+            if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+            setItems(decrypted);
+            setTotalEntryCount(merged.totalCount);
+          }
+        })();
+      }
+    });
+  }, [user.uid, lockVault, vaultKey, config, decryptAll]);
 
   useEffect(() => {
     const onFocusOrVisible = () => {
@@ -601,42 +772,6 @@ export function PasswordVault({ user }: { user: User }) {
       document.removeEventListener('visibilitychange', onVisibilityOrFocus);
     };
   }, [vaultKey, lockVault]);
-
-  async function decryptAll(
-    key: CryptoKey,
-    vaultId: string,
-    rawEntries: PublicEncryptedPasswordEntry[]
-  ): Promise<DecryptedPasswordItem[]> {
-    return Promise.all(
-      rawEntries.map(async (entry) => {
-        try {
-          const payload = await decryptPasswordEntry(key, { userId: user.uid, vaultId }, entry);
-          const accounts = getEntryAccounts(payload);
-          return {
-            id: entry.id,
-            ...payload,
-            accounts,
-            createdAt: entry.createdAt,
-            updatedAt: entry.updatedAt,
-          };
-        } catch {
-          return {
-            id: entry.id,
-            title: 'Encrypted entry (decryption failed)',
-            website: '',
-            username: '',
-            password: '',
-            notes: '',
-            category: 'other' as PasswordCategory,
-            accounts: [{ id: 'error', label: '', username: '', password: '', notes: '' }],
-            createdAt: entry.createdAt,
-            updatedAt: entry.updatedAt,
-            decryptionError: true,
-          };
-        }
-      })
-    );
-  }
 
   async function loadAllEncryptedPages(
     expectedVaultId: string
@@ -779,6 +914,14 @@ export function PasswordVault({ user }: { user: User }) {
       setTotalEntryCount(0);
       setVaultKey(key);
       setItems([]);
+      await saveEncryptedPasswordVaultSnapshot({
+        userId: user.uid,
+        configured: true,
+        config: saved.config,
+        entries: [],
+        totalCount: 0,
+      });
+      setHasOfflineCache(true);
       setPassphrase('');
       setConfirmPassphrase('');
       setRecoveryAnswer('');
@@ -816,13 +959,68 @@ export function PasswordVault({ user }: { user: User }) {
     authBusyRef.current = true;
     setAuthBusy(true);
 
+    const unlockFromOfflineCache = async () => {
+      const [cache, outbox] = await Promise.all([
+        readOfflinePasswordVaultCache(user.uid),
+        listPasswordOutbox(user.uid),
+      ]);
+      const merged = mergeEncryptedVaultWithOutbox(cache, outbox);
+      if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+      if (!merged.configured || !merged.config) {
+        setError(
+          'Your Password Vault is not cached for offline use on this device yet. Connect to the internet once and unlock to enable offline access.'
+        );
+        return;
+      }
+
+      const key = await unlockVaultCrypto(passphrase, user.uid, merged.config);
+      if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+
+      const serverIvById = new Map<string, string>();
+      for (const entry of cache?.entries ?? []) {
+        serverIvById.set(entry.id, entry.iv);
+      }
+
+      const decrypted = await decryptAll(key, merged.config.vaultId, merged.entries, serverIvById);
+      if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+
+      setConfigured(true);
+      setConfig(merged.config);
+      setTotalEntryCount(merged.totalCount);
+      setHasOfflineCache(true);
+      setOutboxMap(merged.outboxByEntryId);
+      setConflictOps(merged.conflictOps);
+      setFailedOps(merged.failedOps);
+      setVaultKey(key);
+      setItems(decrypted);
+      setPassphrase('');
+      setShowMaster(false);
+      setNotice(
+        'Unlocked locally in Offline Mode. You can view, add, edit, and delete passwords—changes remain AES-256-GCM encrypted and sync automatically when online.'
+      );
+    };
+
     try {
+      if (!isOnline || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        await unlockFromOfflineCache();
+        return;
+      }
+
+      // Drain any pending offline password mutations FIRST so fresh server pull never clobbers them
+      const existingOutbox = await listPasswordOutbox(user.uid);
+      if (existingOutbox.some((op) => op.syncStatus === 'pending' || op.syncStatus === 'syncing')) {
+        const syncRes = await syncPasswordOutbox(user);
+        if (syncRes.abortedForAuth) return;
+      }
+
       const firstPage = await fetchPasswordVault(user, { limit: 100 });
       if (!mountedRef.current || epoch !== lockEpochRef.current) return;
 
       if (!firstPage.configured || !firstPage.config) {
+        await clearOfflinePasswordVaultForUser(user.uid);
         setConfigured(false);
         setConfig(null);
+        setHasOfflineCache(false);
         setTotalEntryCount(0);
         setPassphrase('');
         setError(
@@ -849,18 +1047,63 @@ export function PasswordVault({ user }: { user: User }) {
         pages += 1;
       }
 
-      const decrypted = await decryptAll(key, activeConfig.vaultId, allEncrypted);
+      // Save strictly ciphertext-only snapshot for uniform offline Password Vault access
+      const remainingOutbox = await listPasswordOutbox(user.uid);
+      const hasQuarantined = remainingOutbox.some((o) => Boolean(o.quarantinedConfig));
+      if (!hasQuarantined) {
+        await saveEncryptedPasswordVaultSnapshot({
+          userId: user.uid,
+          configured: true,
+          config: activeConfig,
+          entries: allEncrypted,
+          totalCount: firstPage.totalCount,
+        });
+      }
+
+      const serverSnapshot = {
+        userId: user.uid,
+        configured: true,
+        config: activeConfig,
+        entries: allEncrypted,
+        totalCount: firstPage.totalCount,
+        syncedAt: Date.now(),
+      };
+      const merged = mergeEncryptedVaultWithOutbox(serverSnapshot, remainingOutbox);
+      const serverIvById = new Map<string, string>();
+      for (const entry of allEncrypted) {
+        serverIvById.set(entry.id, entry.iv);
+      }
+
+      const decrypted = await decryptAll(key, activeConfig.vaultId, merged.entries, serverIvById);
       if (!mountedRef.current || epoch !== lockEpochRef.current) return;
 
       setConfigured(true);
       setConfig(activeConfig);
-      setTotalEntryCount(firstPage.totalCount);
+      setTotalEntryCount(merged.totalCount);
+      setHasOfflineCache(true);
+      setOutboxMap(merged.outboxByEntryId);
+      setConflictOps(merged.conflictOps);
+      setFailedOps(merged.failedOps);
       setVaultKey(key);
       setItems(decrypted);
       setPassphrase('');
       setShowMaster(false);
     } catch (err) {
       if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+      if (classifyAuthFailure(err) === 'hard_auth_rejected') {
+        await signOutAndWipeAll('Your session expired or was revoked.');
+        return;
+      }
+      if (isLikelyNetworkError(err)) {
+        try {
+          await unlockFromOfflineCache();
+          return;
+        } catch (offlineErr) {
+          if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+          setError(offlineErr instanceof Error ? offlineErr.message : 'Incorrect master passphrase');
+          return;
+        }
+      }
       setError(err instanceof Error ? err.message : 'Incorrect master passphrase');
     } finally {
       authBusyRef.current = false;
@@ -1039,18 +1282,31 @@ export function PasswordVault({ user }: { user: User }) {
 
       if (!mountedRef.current || epoch !== lockEpochRef.current) return;
 
-      // Reset is already committed on server; update config immediately even if entry fetch hits transient error
+      // Reset is already committed on server; update config & offline cache immediately
       setConfigured(true);
       setConfig(completed.config);
+      await applyOnlinePasswordMutationToCache({
+        userId: user.uid,
+        type: 'update_config',
+        config: completed.config,
+      });
       clearRecoveryForms();
       lockedModeRef.current = 'unlock';
       setLockedMode('unlock');
 
       try {
         const loaded = await loadAllEncryptedPages(completed.config.vaultId);
+        await saveEncryptedPasswordVaultSnapshot({
+          userId: user.uid,
+          configured: true,
+          config: completed.config,
+          entries: loaded.entries,
+          totalCount: loaded.totalCount,
+        });
         const decrypted = await decryptAll(key, completed.config.vaultId, loaded.entries);
         if (!mountedRef.current || epoch !== lockEpochRef.current) return;
         setTotalEntryCount(loaded.totalCount);
+        setHasOfflineCache(true);
         setVaultKey(key);
         setItems(decrypted);
         setNotice(
@@ -1106,8 +1362,10 @@ export function PasswordVault({ user }: { user: User }) {
       }
 
       if (!mountedRef.current) return;
+      await clearOfflinePasswordVaultForUser(user.uid);
       setConfigured(false);
       setConfig(null);
+      setHasOfflineCache(false);
       setTotalEntryCount(0);
       setSetupStep(1);
       lockVault('Password Vault has been permanently wiped. You can now set up a new vault.');
@@ -1251,6 +1509,11 @@ export function PasswordVault({ user }: { user: User }) {
 
         if (!mountedRef.current || epoch !== lockEpochRef.current) return;
         setConfig(res.config);
+        await applyOnlinePasswordMutationToCache({
+          userId: user.uid,
+          type: 'update_config',
+          config: res.config,
+        });
         closeSettingsModal();
         setNotice(
           settingsEnableQuestion && settingsEnableTotp
@@ -1333,6 +1596,18 @@ export function PasswordVault({ user }: { user: User }) {
         setTotalEntryCount(loaded.totalCount);
         setVaultKey(newDek);
         setItems(decryptedItems);
+        const refreshedAfterUpgrade = await loadAllEncryptedPages(res.config.vaultId).catch(
+          () => null
+        );
+        if (refreshedAfterUpgrade) {
+          await saveEncryptedPasswordVaultSnapshot({
+            userId: user.uid,
+            configured: true,
+            config: res.config,
+            entries: refreshedAfterUpgrade.entries,
+            totalCount: refreshedAfterUpgrade.totalCount,
+          });
+        }
         closeSettingsModal();
         setNotice(
           `Vault upgraded to v2! Non-destructive Master Passphrase reset is now active for all ${decryptedItems.length} saved passwords.`
@@ -1519,6 +1794,16 @@ export function PasswordVault({ user }: { user: User }) {
     setError(null);
     setNotice(null);
     try {
+      const existingTarget = targetEditId ? items.find((it) => it.id === targetEditId) : undefined;
+      const savePayload = {
+        title: form.title,
+        website: form.website,
+        username: primary.username,
+        password: primary.password,
+        notes: form.notes,
+        category: form.category,
+        accounts: form.accounts,
+      };
       const encrypted = await encryptPasswordEntry(
         vaultKey,
         {
@@ -1527,102 +1812,190 @@ export function PasswordVault({ user }: { user: User }) {
           entryId: targetEditId ?? undefined,
           version: activeVersion,
         },
-        {
-          title: form.title,
-          website: form.website,
-          username: primary.username,
-          password: primary.password,
-          notes: form.notes,
-          category: form.category,
-          accounts: form.accounts,
-        }
+        savePayload
       );
 
-      if (targetEditId) {
-        const { entry } = await updateEncryptedPasswordEntry(user, targetEditId, {
-          vaultId: encrypted.vaultId,
-          iv: encrypted.iv,
-          ciphertext: encrypted.ciphertext,
-          version: encrypted.version,
-        });
-        if (!mountedRef.current || epoch !== lockEpochRef.current) return;
-
-        const decrypted = await decryptPasswordEntry(
-          vaultKey,
-          { userId: user.uid, vaultId: activeVaultId },
-          entry
-        );
-        if (!mountedRef.current || epoch !== lockEpochRef.current) return;
-
-        const normalizedAccounts = getEntryAccounts(decrypted);
-        setItems((prev) =>
-          prev.map((it) =>
-            it.id === targetEditId
-              ? {
-                  id: entry.id,
-                  ...decrypted,
-                  accounts: normalizedAccounts,
-                  createdAt: entry.createdAt,
-                  updatedAt: entry.updatedAt,
-                }
-              : it
-          )
-        );
-        setActiveAccountByEntry((prev) => {
-          const currentId = prev[targetEditId];
-          if (currentId && normalizedAccounts.some((a) => a.id === currentId)) return prev;
-          return { ...prev, [targetEditId]: normalizedAccounts[0]!.id };
-        });
-        setRevealedIds((prev) => {
-          const prefix = `${targetEditId}:`;
-          let changed = false;
-          const next = new Set<string>();
-          for (const key of prev) {
-            if (key.startsWith(prefix)) changed = true;
-            else next.add(key);
-          }
-          return changed ? next : prev;
-        });
-        setNotice(
-          normalizedAccounts.length > 1
-            ? `Updated ${decrypted.title} (${normalizedAccounts.length} accounts) with a fresh AES-GCM nonce.`
-            : 'Encrypted login updated with a fresh AES-GCM nonce.'
-        );
-      } else {
-        const { entry } = await createEncryptedPasswordEntry(user, encrypted);
-        if (!mountedRef.current || epoch !== lockEpochRef.current) return;
-
-        const decrypted = await decryptPasswordEntry(
-          vaultKey,
-          { userId: user.uid, vaultId: activeVaultId },
-          entry
-        );
-        if (!mountedRef.current || epoch !== lockEpochRef.current) return;
-
-        const normalizedAccounts = getEntryAccounts(decrypted);
-        setItems((prev) => [
-          {
-            id: entry.id,
-            ...decrypted,
-            accounts: normalizedAccounts,
-            createdAt: entry.createdAt,
-            updatedAt: entry.updatedAt,
+      const persistOfflineSave = async () => {
+        const nowIso = new Date().toISOString();
+        await enqueueOfflinePasswordMutation({
+          userId: user.uid,
+          vaultId: activeVaultId,
+          vaultVersion: activeVersion,
+          entryId: encrypted.id,
+          op: targetEditId ? 'update' : 'create',
+          baseIv: targetEditId ? existingTarget?.serverIv : undefined,
+          blob: {
+            id: encrypted.id,
+            vaultId: encrypted.vaultId,
+            iv: encrypted.iv,
+            ciphertext: encrypted.ciphertext,
+            version: activeVersion,
           },
-          ...prev,
-        ]);
-        setTotalEntryCount((c) => c + 1);
-        setNotice(
-          normalizedAccounts.length > 1
-            ? `Saved ${decrypted.title} with ${normalizedAccounts.length} encrypted accounts.`
-            : 'Encrypted login saved to your Password Vault.'
-        );
+        });
+        if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+        const normalizedAccounts = getEntryAccounts(savePayload);
+
+        if (targetEditId) {
+          setItems((prev) =>
+            prev.map((it) =>
+              it.id === targetEditId
+                ? {
+                    ...it,
+                    ...savePayload,
+                    accounts: normalizedAccounts,
+                    updatedAt: nowIso,
+                  }
+                : it
+            )
+          );
+          setActiveAccountByEntry((prev) => {
+            const currentId = prev[targetEditId];
+            if (currentId && normalizedAccounts.some((a) => a.id === currentId)) return prev;
+            return { ...prev, [targetEditId]: normalizedAccounts[0]!.id };
+          });
+          setNotice('Updated encrypted login offline · Will auto-sync when online.');
+        } else {
+          setItems((prev) => [
+            {
+              id: encrypted.id,
+              ...savePayload,
+              accounts: normalizedAccounts,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            },
+            ...prev,
+          ]);
+          setTotalEntryCount((c) => c + 1);
+          setNotice('Saved encrypted login offline · Will auto-sync when online.');
+        }
+        await refreshOutboxAndCacheState();
+        closeModal();
+      };
+
+      const currentlyOnline = isOnline && (typeof navigator === 'undefined' || navigator.onLine);
+      if (!currentlyOnline) {
+        await persistOfflineSave();
+        return;
       }
 
-      closeModal();
+      try {
+        if (targetEditId) {
+          const { entry } = await updateEncryptedPasswordEntry(user, targetEditId, {
+            vaultId: encrypted.vaultId,
+            iv: encrypted.iv,
+            ciphertext: encrypted.ciphertext,
+            version: encrypted.version,
+            expectedIv: existingTarget?.serverIv,
+          });
+          if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+
+          await applyOnlinePasswordMutationToCache({
+            userId: user.uid,
+            type: 'upsert_entry',
+            entry,
+          });
+
+          const decrypted = await decryptPasswordEntry(
+            vaultKey,
+            { userId: user.uid, vaultId: activeVaultId },
+            entry
+          );
+          if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+
+          const normalizedAccounts = getEntryAccounts(decrypted);
+          setItems((prev) =>
+            prev.map((it) =>
+              it.id === targetEditId
+                ? {
+                    id: entry.id,
+                    ...decrypted,
+                    accounts: normalizedAccounts,
+                    createdAt: entry.createdAt,
+                    updatedAt: entry.updatedAt,
+                    serverIv: entry.iv,
+                  }
+                : it
+            )
+          );
+          setActiveAccountByEntry((prev) => {
+            const currentId = prev[targetEditId];
+            if (currentId && normalizedAccounts.some((a) => a.id === currentId)) return prev;
+            return { ...prev, [targetEditId]: normalizedAccounts[0]!.id };
+          });
+          setRevealedIds((prev) => {
+            const prefix = `${targetEditId}:`;
+            let changed = false;
+            const next = new Set<string>();
+            for (const key of prev) {
+              if (key.startsWith(prefix)) changed = true;
+              else next.add(key);
+            }
+            return changed ? next : prev;
+          });
+          setNotice(
+            normalizedAccounts.length > 1
+              ? `Updated ${decrypted.title} (${normalizedAccounts.length} accounts) with a fresh AES-GCM nonce.`
+              : 'Encrypted login updated with a fresh AES-GCM nonce.'
+          );
+        } else {
+          const { entry } = await createEncryptedPasswordEntry(user, encrypted);
+          if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+
+          await applyOnlinePasswordMutationToCache({
+            userId: user.uid,
+            type: 'upsert_entry',
+            entry,
+          });
+
+          const decrypted = await decryptPasswordEntry(
+            vaultKey,
+            { userId: user.uid, vaultId: activeVaultId },
+            entry
+          );
+          if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+
+          const normalizedAccounts = getEntryAccounts(decrypted);
+          setItems((prev) => [
+            {
+              id: entry.id,
+              ...decrypted,
+              accounts: normalizedAccounts,
+              createdAt: entry.createdAt,
+              updatedAt: entry.updatedAt,
+              serverIv: entry.iv,
+            },
+            ...prev,
+          ]);
+          setTotalEntryCount((c) => c + 1);
+          setNotice(
+            normalizedAccounts.length > 1
+              ? `Saved ${decrypted.title} with ${normalizedAccounts.length} encrypted accounts.`
+              : 'Encrypted login saved to your Password Vault.'
+          );
+        }
+
+        closeModal();
+      } catch (apiErr) {
+        if (classifyAuthFailure(apiErr) === 'hard_auth_rejected') {
+          await signOutAndWipeAll('Your session expired or was revoked.');
+          return;
+        }
+        if (isLikelyNetworkError(apiErr)) {
+          await persistOfflineSave();
+          return;
+        }
+        throw apiErr;
+      }
     } catch (err) {
       if (!mountedRef.current || epoch !== lockEpochRef.current) return;
       if (err instanceof ApiClientError && err.code === 'VAULT_EPOCH_MISMATCH') {
         lockVault('Your Password Vault was updated on another device. Please unlock again.');
+        return;
+      }
+      if (err instanceof ApiClientError && err.code === 'ENTRY_VERSION_CONFLICT') {
+        setError(
+          'This service card was modified on another device. Lock and unlock to pull the latest version before editing.'
+        );
         return;
       }
       setError(err instanceof Error ? err.message : 'Failed to save encrypted password');
@@ -1663,6 +2036,15 @@ export function PasswordVault({ user }: { user: User }) {
     setError(null);
     setNotice(null);
     try {
+      const quickPayload = {
+        title: quickAddTarget.title,
+        website: quickAddTarget.website,
+        username: nextAccounts[0]!.username,
+        password: nextAccounts[0]!.password,
+        notes: quickAddTarget.notes,
+        category: quickAddTarget.category,
+        accounts: nextAccounts,
+      };
       const encrypted = await encryptPasswordEntry(
         vaultKey,
         {
@@ -1671,69 +2053,131 @@ export function PasswordVault({ user }: { user: User }) {
           entryId: targetId,
           version: activeVersion,
         },
-        {
-          title: quickAddTarget.title,
-          website: quickAddTarget.website,
-          username: nextAccounts[0]!.username,
-          password: nextAccounts[0]!.password,
-          notes: quickAddTarget.notes,
-          category: quickAddTarget.category,
-          accounts: nextAccounts,
+        quickPayload
+      );
+
+      const persistOfflineQuickAdd = async () => {
+        const nowIso = new Date().toISOString();
+        await enqueueOfflinePasswordMutation({
+          userId: user.uid,
+          vaultId: activeVaultId,
+          vaultVersion: activeVersion,
+          entryId: targetId,
+          op: 'update',
+          baseIv: quickAddTarget.serverIv,
+          blob: {
+            id: encrypted.id,
+            vaultId: encrypted.vaultId,
+            iv: encrypted.iv,
+            ciphertext: encrypted.ciphertext,
+            version: activeVersion,
+          },
+        });
+        if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+        setItems((prev) =>
+          prev.map((it) =>
+            it.id === targetId
+              ? {
+                  ...it,
+                  ...quickPayload,
+                  accounts: nextAccounts,
+                  updatedAt: nowIso,
+                }
+              : it
+          )
+        );
+        setActiveAccountByEntry((prev) => ({ ...prev, [targetId]: newAccount.id }));
+        await refreshOutboxAndCacheState();
+        closeQuickAddModal();
+        setNotice(
+          `Added account to ${quickAddTarget.title} offline (${nextAccounts.length} accounts total) · Will auto-sync when online.`
+        );
+      };
+
+      const currentlyOnline = isOnline && (typeof navigator === 'undefined' || navigator.onLine);
+      if (!currentlyOnline) {
+        await persistOfflineQuickAdd();
+        return;
+      }
+
+      try {
+        const { entry } = await updateEncryptedPasswordEntry(user, targetId, {
+          vaultId: encrypted.vaultId,
+          iv: encrypted.iv,
+          ciphertext: encrypted.ciphertext,
+          version: encrypted.version,
+          expectedIv: quickAddTarget.serverIv,
+        });
+        if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+
+        await applyOnlinePasswordMutationToCache({
+          userId: user.uid,
+          type: 'upsert_entry',
+          entry,
+        });
+
+        const decrypted = await decryptPasswordEntry(
+          vaultKey,
+          { userId: user.uid, vaultId: activeVaultId },
+          entry
+        );
+        if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+
+        const normalizedAccounts = getEntryAccounts(decrypted);
+        const addedAccount =
+          normalizedAccounts.find((a) => a.id === newAccount.id) ??
+          normalizedAccounts[normalizedAccounts.length - 1]!;
+
+        setItems((prev) =>
+          prev.map((it) =>
+            it.id === targetId
+              ? {
+                  id: entry.id,
+                  ...decrypted,
+                  accounts: normalizedAccounts,
+                  createdAt: entry.createdAt,
+                  updatedAt: entry.updatedAt,
+                  serverIv: entry.iv,
+                }
+              : it
+          )
+        );
+        setActiveAccountByEntry((prev) => ({ ...prev, [targetId]: addedAccount.id }));
+        setRevealedIds((prev) => {
+          const prefix = `${targetId}:`;
+          let changed = false;
+          const next = new Set<string>();
+          for (const key of prev) {
+            if (key.startsWith(prefix)) changed = true;
+            else next.add(key);
+          }
+          return changed ? next : prev;
+        });
+        closeQuickAddModal();
+        setNotice(
+          `Added account to ${decrypted.title} (${normalizedAccounts.length} accounts total in this card).`
+        );
+      } catch (apiErr) {
+        if (classifyAuthFailure(apiErr) === 'hard_auth_rejected') {
+          await signOutAndWipeAll('Your session expired or was revoked.');
+          return;
         }
-      );
-
-      const { entry } = await updateEncryptedPasswordEntry(user, targetId, {
-        vaultId: encrypted.vaultId,
-        iv: encrypted.iv,
-        ciphertext: encrypted.ciphertext,
-        version: encrypted.version,
-      });
-      if (!mountedRef.current || epoch !== lockEpochRef.current) return;
-
-      const decrypted = await decryptPasswordEntry(
-        vaultKey,
-        { userId: user.uid, vaultId: activeVaultId },
-        entry
-      );
-      if (!mountedRef.current || epoch !== lockEpochRef.current) return;
-
-      const normalizedAccounts = getEntryAccounts(decrypted);
-      const addedAccount =
-        normalizedAccounts.find((a) => a.id === newAccount.id) ??
-        normalizedAccounts[normalizedAccounts.length - 1]!;
-
-      setItems((prev) =>
-        prev.map((it) =>
-          it.id === targetId
-            ? {
-                id: entry.id,
-                ...decrypted,
-                accounts: normalizedAccounts,
-                createdAt: entry.createdAt,
-                updatedAt: entry.updatedAt,
-              }
-            : it
-        )
-      );
-      setActiveAccountByEntry((prev) => ({ ...prev, [targetId]: addedAccount.id }));
-      setRevealedIds((prev) => {
-        const prefix = `${targetId}:`;
-        let changed = false;
-        const next = new Set<string>();
-        for (const key of prev) {
-          if (key.startsWith(prefix)) changed = true;
-          else next.add(key);
+        if (isLikelyNetworkError(apiErr)) {
+          await persistOfflineQuickAdd();
+          return;
         }
-        return changed ? next : prev;
-      });
-      closeQuickAddModal();
-      setNotice(
-        `Added account to ${decrypted.title} (${normalizedAccounts.length} accounts total in this card).`
-      );
+        throw apiErr;
+      }
     } catch (err) {
       if (!mountedRef.current || epoch !== lockEpochRef.current) return;
       if (err instanceof ApiClientError && err.code === 'VAULT_EPOCH_MISMATCH') {
         lockVault('Your Password Vault was updated on another device. Please unlock again.');
+        return;
+      }
+      if (err instanceof ApiClientError && err.code === 'ENTRY_VERSION_CONFLICT') {
+        setError(
+          'This service card was modified on another device. Lock and unlock to refresh before adding an account.'
+        );
         return;
       }
       setError(err instanceof Error ? err.message : 'Failed to add account to card');
@@ -1744,13 +2188,14 @@ export function PasswordVault({ user }: { user: User }) {
   }
 
   async function handleDeleteEntry(id: string) {
+    if (!config) return;
     const epoch = lockEpochRef.current;
+    const activeVersion: 1 | 2 = config.version === 1 ? 1 : 2;
     setMutatingId(id);
     setError(null);
     setNotice(null);
-    try {
-      await deleteEncryptedPasswordEntry(user, id);
-      if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+
+    const applyLocalDeleteUi = (message: string) => {
       setItems((prev) => prev.filter((it) => it.id !== id));
       setActiveAccountByEntry((prev) => {
         if (!(id in prev)) return prev;
@@ -1770,12 +2215,150 @@ export function PasswordVault({ user }: { user: User }) {
       });
       setTotalEntryCount((c) => Math.max(0, c - 1));
       setConfirmDeleteId(null);
-      setNotice('Service card permanently deleted.');
+      setNotice(message);
+    };
+
+    const persistOfflineDelete = async () => {
+      await enqueueOfflinePasswordMutation({
+        userId: user.uid,
+        vaultId: config.vaultId,
+        vaultVersion: activeVersion,
+        entryId: id,
+        op: 'delete',
+      });
+      if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+      await refreshOutboxAndCacheState();
+      applyLocalDeleteUi('Deletion queued offline · Will sync when online.');
+    };
+
+    try {
+      const currentlyOnline = isOnline && (typeof navigator === 'undefined' || navigator.onLine);
+      if (!currentlyOnline) {
+        await persistOfflineDelete();
+        return;
+      }
+
+      try {
+        await deleteEncryptedPasswordEntry(user, id, {
+          vaultId: config.vaultId,
+          version: activeVersion,
+        });
+        if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+        await applyOnlinePasswordMutationToCache({
+          userId: user.uid,
+          type: 'delete_entry',
+          entryId: id,
+        });
+        await discardPasswordOutboxItem(user.uid, id);
+        await refreshOutboxAndCacheState();
+        applyLocalDeleteUi('Service card permanently deleted.');
+      } catch (apiErr) {
+        if (classifyAuthFailure(apiErr) === 'hard_auth_rejected') {
+          await signOutAndWipeAll('Your session expired or was revoked.');
+          return;
+        }
+        if (isLikelyNetworkError(apiErr)) {
+          await persistOfflineDelete();
+          return;
+        }
+        throw apiErr;
+      }
     } catch (err) {
       if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+      if (err instanceof ApiClientError && err.code === 'VAULT_EPOCH_MISMATCH') {
+        lockVault('Your Password Vault was updated on another device. Please unlock again.');
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Failed to delete entry');
     } finally {
       if (mountedRef.current) setMutatingId(null);
+    }
+  }
+
+  async function handleResolveConflictKeepLocal(op: OfflinePasswordOutboxRecord) {
+    if (!vaultKey || !config || !op.conflictServerEntry || !isOnline) return;
+    const localItem = items.find((it) => it.id === op.entryId);
+    if (!localItem || localItem.decryptionError) return;
+
+    const epoch = lockEpochRef.current;
+    const activeVersion: 1 | 2 = config.version === 1 ? 1 : 2;
+    setResolvingConflictId(op.entryId);
+    setError(null);
+    try {
+      const encrypted = await encryptPasswordEntry(
+        vaultKey,
+        {
+          userId: user.uid,
+          vaultId: config.vaultId,
+          entryId: op.entryId,
+          version: activeVersion,
+        },
+        {
+          title: localItem.title,
+          website: localItem.website,
+          username: localItem.accounts[0]?.username ?? localItem.username,
+          password: localItem.accounts[0]?.password ?? localItem.password,
+          notes: localItem.notes,
+          category: localItem.category,
+          accounts: localItem.accounts,
+        }
+      );
+
+      const { entry } = await updateEncryptedPasswordEntry(user, op.entryId, {
+        vaultId: encrypted.vaultId,
+        iv: encrypted.iv,
+        ciphertext: encrypted.ciphertext,
+        version: encrypted.version,
+        expectedIv: op.conflictServerEntry.iv,
+      });
+      if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+
+      await applyOnlinePasswordMutationToCache({
+        userId: user.uid,
+        type: 'upsert_entry',
+        entry,
+      });
+      await discardPasswordOutboxItem(user.uid, op.entryId);
+      await refreshOutboxAndCacheState();
+      setNotice(`Synced your local edits for "${localItem.title}".`);
+    } catch (err) {
+      if (!mountedRef.current || epoch !== lockEpochRef.current) return;
+      setError(err instanceof Error ? err.message : 'Could not resolve conflict');
+    } finally {
+      if (mountedRef.current) setResolvingConflictId(null);
+    }
+  }
+
+  async function handleDiscardOutboxOp(op: OfflinePasswordOutboxRecord) {
+    setResolvingConflictId(op.entryId);
+    setError(null);
+    try {
+      if (op.conflictServerEntry) {
+        await applyOnlinePasswordMutationToCache({
+          userId: user.uid,
+          type: 'upsert_entry',
+          entry: op.conflictServerEntry,
+        });
+      }
+      await discardPasswordOutboxItem(user.uid, op.entryId);
+      const [cache, outbox] = await Promise.all([
+        readOfflinePasswordVaultCache(user.uid),
+        listPasswordOutbox(user.uid),
+      ]);
+      const merged = mergeEncryptedVaultWithOutbox(cache, outbox);
+      if (vaultKey && config && merged.configured && merged.config?.vaultId === config.vaultId) {
+        const serverIvById = new Map<string, string>();
+        for (const e of cache?.entries ?? []) serverIvById.set(e.id, e.iv);
+        const decrypted = await decryptAll(vaultKey, config.vaultId, merged.entries, serverIvById);
+        if (mountedRef.current) {
+          setItems(decrypted);
+          setTotalEntryCount(merged.totalCount);
+        }
+      }
+      await refreshOutboxAndCacheState();
+      setNotice('Kept server version and cleared offline conflict.');
+    } finally {
+      if (mountedRef.current) setResolvingConflictId(null);
     }
   }
 
@@ -1933,6 +2516,16 @@ export function PasswordVault({ user }: { user: User }) {
               <ShieldCheck className="h-3.5 w-3.5" />
               Zero-Knowledge AES-256-GCM
             </span>
+            {!isOnline ? (
+              <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-200">
+                <CloudOff className="h-3 w-3" />
+                Offline Mode
+              </span>
+            ) : hasOfflineCache ? (
+              <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-medium text-sky-200">
+                Offline Ready
+              </span>
+            ) : null}
           </div>
           <p className="text-xs text-slate-400">
             Save your Facebook, Google, banking, and work passwords securely—encrypted in your
@@ -1953,9 +2546,10 @@ export function PasswordVault({ user }: { user: User }) {
             {config?.version === 2 ? (
               <button
                 type="button"
-                disabled={settingsBusy}
+                disabled={settingsBusy || !isOnline}
+                title={!isOnline ? 'Requires internet connection' : undefined}
                 onClick={() => void openRecoverySettingsModal('update_recovery')}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-45"
               >
                 <Smartphone className="h-3.5 w-3.5 text-emerald-300" />
                 {config.totpEnabled ? 'Recovery & 2FA' : 'Link Authenticator'}
@@ -2097,11 +2691,15 @@ export function PasswordVault({ user }: { user: User }) {
 
                 <button
                   type="submit"
-                  disabled={initEnrollmentBusy}
+                  disabled={initEnrollmentBusy || !isOnline}
                   className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-3 text-sm font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50"
                 >
-                  {initEnrollmentBusy ? 'Preparing Recovery Setup…' : 'Continue to Recovery Setup'}
-                  <ArrowRight className="h-4 w-4" />
+                  {!isOnline
+                    ? 'Internet connection required for first-time setup'
+                    : initEnrollmentBusy
+                      ? 'Preparing Recovery Setup…'
+                      : 'Continue to Recovery Setup'}
+                  {isOnline ? <ArrowRight className="h-4 w-4" /> : null}
                 </button>
               </form>
             </>
@@ -2390,25 +2988,31 @@ export function PasswordVault({ user }: { user: User }) {
                 {config?.recoverable ? (
                   <button
                     type="button"
-                    disabled={authBusy || resetBusy}
+                    disabled={authBusy || resetBusy || !isOnline}
+                    title={!isOnline ? 'Recovery requires an internet connection' : undefined}
                     onClick={() => void openNonDestructiveRecovery()}
-                    className="text-xs font-medium text-indigo-300 transition hover:text-indigo-200 disabled:opacity-50"
+                    className="text-xs font-medium text-indigo-300 transition hover:text-indigo-200 disabled:opacity-45"
                   >
-                    Forgot Master Passphrase? Reset without losing passwords
+                    {isOnline
+                      ? 'Forgot Master Passphrase? Reset without losing passwords'
+                      : 'Master Passphrase recovery requires an internet connection'}
                   </button>
                 ) : (
                   <button
                     type="button"
-                    disabled={authBusy || resetBusy}
+                    disabled={authBusy || resetBusy || !isOnline}
+                    title={!isOnline ? 'Vault wipe requires an internet connection' : undefined}
                     onClick={() => {
                       setError(null);
                       clearRecoveryForms();
                       lockedModeRef.current = 'wipe';
                       setLockedMode('wipe');
                     }}
-                    className="text-xs text-slate-400 transition hover:text-rose-300 disabled:opacity-50"
+                    className="text-xs text-slate-400 transition hover:text-rose-300 disabled:opacity-45"
                   >
-                    Forgot Master Passphrase? (Legacy vault wipe)
+                    {isOnline
+                      ? 'Forgot Master Passphrase? (Legacy vault wipe)'
+                      : 'Vault wipe requires an internet connection'}
                   </button>
                 )}
               </div>
@@ -2770,8 +3374,10 @@ export function PasswordVault({ user }: { user: User }) {
               </div>
               <button
                 type="button"
+                disabled={!isOnline}
+                title={!isOnline ? 'Requires internet connection' : undefined}
                 onClick={() => void openRecoverySettingsModal('upgrade')}
-                className="shrink-0 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:bg-amber-400"
+                className="shrink-0 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:bg-amber-400 disabled:opacity-45"
               >
                 Enable Recovery
               </button>
@@ -2789,12 +3395,80 @@ export function PasswordVault({ user }: { user: User }) {
               </div>
               <button
                 type="button"
-                disabled={settingsBusy}
+                disabled={settingsBusy || !isOnline}
+                title={!isOnline ? 'Requires internet connection' : undefined}
                 onClick={() => void openRecoverySettingsModal('update_recovery')}
-                className="shrink-0 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+                className="shrink-0 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-45"
               >
                 Activate Now
               </button>
+            </div>
+          ) : null}
+
+          {/* Offline Conflict & Failed Sync Resolution Card */}
+          {conflictOps.length > 0 || failedOps.length > 0 ? (
+            <div className="space-y-3 rounded-2xl border border-rose-500/40 bg-rose-500/10 p-4 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold text-rose-100">
+                  <AlertTriangle className="h-4 w-4 text-rose-400" />
+                  <span>
+                    {conflictOps.length + failedOps.length} offline password{' '}
+                    {conflictOps.length + failedOps.length === 1 ? 'change needs' : 'changes need'}{' '}
+                    your review
+                  </span>
+                </div>
+                {isOnline && onTriggerSync ? (
+                  <button
+                    type="button"
+                    onClick={onTriggerSync}
+                    className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/10 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/20"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    Retry Sync
+                  </button>
+                ) : null}
+              </div>
+              <div className="space-y-2">
+                {[...conflictOps, ...failedOps].map((op) => {
+                  const localMatch = items.find((it) => it.id === op.entryId);
+                  const isBusyResolve = resolvingConflictId === op.entryId;
+                  return (
+                    <div
+                      key={op.key}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/25 bg-black/35 px-3 py-2.5"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-medium text-white">
+                          {localMatch?.title ?? `Entry ${op.entryId.slice(0, 8)}`} ({op.op})
+                        </p>
+                        <p className="text-[11px] text-rose-200/85">
+                          {op.lastError ?? 'Could not sync offline change.'}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {op.syncStatus === 'conflict' && op.conflictServerEntry && isOnline ? (
+                          <button
+                            type="button"
+                            disabled={isBusyResolve}
+                            onClick={() => void handleResolveConflictKeepLocal(op)}
+                            className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                          >
+                            Keep My Offline Edit
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          disabled={isBusyResolve}
+                          onClick={() => void handleDiscardOutboxOp(op)}
+                          className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                        >
+                          {op.conflictServerEntry ? 'Keep Server Version' : 'Discard Change'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           ) : null}
 
@@ -2897,6 +3571,22 @@ export function PasswordVault({ user }: { user: User }) {
                               {!item.decryptionError && accountCount > 1 ? (
                                 <span className="shrink-0 rounded-full border border-indigo-500/30 bg-indigo-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-indigo-200">
                                   {accountCount} accounts
+                                </span>
+                              ) : null}
+                              {outboxMap.has(item.id) ? (
+                                <span
+                                  className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                                    outboxMap.get(item.id)?.syncStatus === 'conflict' ||
+                                    outboxMap.get(item.id)?.syncStatus === 'failed'
+                                      ? 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                                      : 'border-amber-500/35 bg-amber-500/15 text-amber-200'
+                                  }`}
+                                >
+                                  {outboxMap.get(item.id)?.syncStatus === 'conflict'
+                                    ? 'Conflict'
+                                    : outboxMap.get(item.id)?.syncStatus === 'failed'
+                                      ? 'Sync failed'
+                                      : 'Pending sync'}
                                 </span>
                               ) : null}
                             </div>

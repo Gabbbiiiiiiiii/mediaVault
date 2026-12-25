@@ -6,6 +6,7 @@ import { apiError, getTrustedClientIp, privateJson } from './http';
 import {
   createPasswordRepo,
   EntryIdConflictError,
+  EntryVersionConflictError,
   InvalidRecoveryVerificationError,
   InvalidTotpSetupError,
   InvalidVaultProofError,
@@ -29,6 +30,7 @@ import {
   decodePasswordCursor,
   encodePasswordCursor,
   listPasswordsQuerySchema,
+  passwordDeleteQuerySchema,
   passwordEntryCreateSchema,
   passwordEntryIdParamSchema,
   passwordEntryUpdateSchema,
@@ -210,6 +212,18 @@ function handlePasswordError(err: unknown): NextResponse {
   }
   if (err instanceof EntryIdConflictError) {
     return apiError(409, 'ENTRY_ID_CONFLICT', err.message);
+  }
+  if (err instanceof EntryVersionConflictError) {
+    return privateJson(
+      {
+        error: {
+          code: 'ENTRY_VERSION_CONFLICT',
+          message: err.message,
+        },
+        serverEntry: serializeEntry(err.serverEntry),
+      },
+      { status: 409 }
+    );
   }
   if (err instanceof IvReuseError) {
     return apiError(409, 'IV_REUSE_REJECTED', err.message);
@@ -1069,8 +1083,26 @@ export async function handleDeletePasswordEntry(
       return apiError(422, 'INVALID_ID', 'Invalid password entry identifier');
     }
 
+    const searchParams = req.nextUrl.searchParams;
+    const rawVaultId = searchParams.get('vaultId') ?? undefined;
+    const rawVersion = searchParams.get('version') ?? undefined;
+    let epoch: { vaultId: string; version: number } | undefined;
+    if (rawVaultId !== undefined || rawVersion !== undefined) {
+      const epochParsed = passwordDeleteQuerySchema.safeParse({
+        vaultId: rawVaultId,
+        version: rawVersion,
+      });
+      if (!epochParsed.success || !epochParsed.data.vaultId || !epochParsed.data.version) {
+        return apiError(422, 'VALIDATION_ERROR', 'Invalid vault epoch query parameters');
+      }
+      epoch = {
+        vaultId: epochParsed.data.vaultId,
+        version: epochParsed.data.version,
+      };
+    }
+
     const repo = overrides?.repo ?? createPasswordRepo();
-    const deleted = await repo.deleteEntry(gate.user.uid, idParsed.data);
+    const deleted = await repo.deleteEntry(gate.user.uid, idParsed.data, epoch);
     if (!deleted) {
       return apiError(404, 'NOT_FOUND', 'Password entry not found');
     }

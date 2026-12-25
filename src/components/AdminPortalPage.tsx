@@ -8,7 +8,6 @@ import {
   GoogleAuthProvider,
   onAuthStateChanged,
   signInWithPopup,
-  signOut,
   type User,
 } from 'firebase/auth';
 import {
@@ -28,6 +27,8 @@ import {
 import { verifyAdminSession } from '@/lib/api-client';
 import { BILLING_CONSTANTS } from '@/lib/billing';
 import { getFirebaseClientAuth, isFirebaseConfigured } from '@/lib/firebase-client';
+import { wipeAllOfflineData } from '@/lib/offline-db';
+import { publishOfflineBroadcast, signOutAndWipeAll } from '@/lib/offline-session';
 import { BrandLogo } from './BrandLogo';
 
 // Code-split AdminConsole so unauthorized visitors never download admin dashboard JS
@@ -224,6 +225,10 @@ export function AdminPortalPage() {
         adminSignInAttemptRef.current = false;
 
         if (res.ok) {
+          // Ensure no lingering standard-user offline data or open user tabs coexist with an Admin session
+          publishOfflineBroadcast({ type: 'LOCK_AND_WIPE' });
+          await wipeAllOfflineData();
+          if (cancelled) return;
           setRoleState('admin');
           setSignInError(null);
           return;
@@ -236,8 +241,7 @@ export function AdminPortalPage() {
               ? res.message
               : 'Access denied: That Google account is not authorized for the Admin Portal and has been signed out.'
           );
-          const auth = getFirebaseClientAuth();
-          await signOut(auth).catch(() => {
+          await signOutAndWipeAll().catch(() => {
             if (!cancelled) setRoleState('denied');
           });
           return;
@@ -294,7 +298,7 @@ export function AdminPortalPage() {
     adminSignInAttemptRef.current = true;
     try {
       const auth = getFirebaseClientAuth();
-      await signOut(auth);
+      await signOutAndWipeAll();
       await signInWithPopup(auth, adminGoogleProvider);
     } catch (err: unknown) {
       adminSignInAttemptRef.current = false;
@@ -802,7 +806,7 @@ export function AdminPortalPage() {
             )}
             <button
               type="button"
-              onClick={() => void signOut(getFirebaseClientAuth())}
+              onClick={() => void signOutAndWipeAll()}
               className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-800 px-4 py-2.5 text-xs font-medium text-slate-300 transition hover:bg-slate-900 hover:text-white"
             >
               <LogOut className="h-3.5 w-3.5" />
@@ -842,7 +846,7 @@ export function AdminPortalPage() {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => void signOut(getFirebaseClientAuth())}
+              onClick={() => void signOutAndWipeAll()}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 px-3 py-1.5 text-xs font-medium text-slate-400 transition hover:bg-slate-900 hover:text-slate-200"
             >
               <LogOut className="h-3.5 w-3.5" />

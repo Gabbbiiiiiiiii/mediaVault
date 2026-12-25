@@ -230,8 +230,11 @@ async function extractVideoPoster(
   }
 }
 
-export async function prepareFileForUpload(rawFile: File): Promise<PreparedUpload> {
-  const mime = rawFile.type.toLowerCase().trim() || 'application/octet-stream';
+export async function prepareFileForUpload(
+  rawFile: File,
+  overrideMime?: string
+): Promise<PreparedUpload> {
+  const mime = (overrideMime || rawFile.type || 'application/octet-stream').toLowerCase().trim();
 
   // Fast-path: raster images (single hardware bitmap decode + instant WebP thumbnail,
   // dynamic-imported full compression only for large > 1.5 MB or > 2560px images)
@@ -266,7 +269,8 @@ export async function prepareFileForUpload(rawFile: File): Promise<PreparedUploa
           const compressed = await imageCompression(rawFile, {
             maxSizeMB: 3.5,
             maxWidthOrHeight: IMAGE_MAX_DIMENSION,
-            useWebWorker: true,
+            // Disabled to maintain strict `worker-src 'self'` CSP without allowing `blob:` workers
+            useWebWorker: false,
             preserveExif: false,
           });
           // Only replace original if compression genuinely reduced size

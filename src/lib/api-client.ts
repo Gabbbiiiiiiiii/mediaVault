@@ -14,12 +14,83 @@ import type { MediaAction } from './validation';
 export class ApiClientError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly retryAfterSeconds?: number;
+  readonly serverEntry?: PublicEncryptedPasswordEntry;
 
-  constructor(message: string, status: number, code: string) {
+  constructor(
+    message: string,
+    status: number,
+    code: string,
+    extra?: { retryAfterSeconds?: number; serverEntry?: PublicEncryptedPasswordEntry }
+  ) {
     super(message);
     this.name = 'ApiClientError';
     this.status = status;
     this.code = code;
+    this.retryAfterSeconds = extra?.retryAfterSeconds;
+    this.serverEntry = extra?.serverEntry;
+  }
+}
+
+export class R2UploadError extends Error {
+  readonly status: number;
+  readonly isNetwork: boolean;
+
+  constructor(message: string, status: number, isNetwork = false) {
+    super(message);
+    this.name = 'R2UploadError';
+    this.status = status;
+    this.isNetwork = isNetwork;
+  }
+}
+
+const DEFAULT_API_TIMEOUT_MS = 25_000;
+const R2_PUT_TIMEOUT_MS = 180_000;
+
+export function isLikelyNetworkError(err: unknown): boolean {
+  if (err instanceof R2UploadError) {
+    return err.isNetwork;
+  }
+  if (err instanceof ApiClientError) {
+    return false;
+  }
+  if (typeof err === 'object' && err !== null && 'code' in err) {
+    const code = String((err as { code?: unknown }).code);
+    if (code === 'auth/network-request-failed') return true;
+    if (code.startsWith('auth/')) return false;
+  }
+  if (err instanceof TypeError) return true;
+  if (err instanceof DOMException && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+    return true;
+  }
+  if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+    return true;
+  }
+  return false;
+}
+
+async function fetchWithTimeout(
+  input: string,
+  init: RequestInit & { timeoutMs?: number } = {}
+): Promise<Response> {
+  const { timeoutMs = DEFAULT_API_TIMEOUT_MS, signal: externalSignal, ...rest } = init;
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...rest, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
@@ -41,14 +112,36 @@ async function parseApiResponse<T>(res: Response): Promise<T> {
     const errObj = (data as { error?: { code?: string; message?: string } })?.error;
     const msg = errObj?.message ?? `Request failed (${res.status})`;
     const code = errObj?.code ?? `HTTP_${res.status}`;
-    throw new ApiClientError(msg, res.status, code);
+    const retryAfterRaw = res.headers.get('Retry-After');
+    const retryAfterNum = retryAfterRaw ? Number(retryAfterRaw) : NaN;
+    const serverEntry = (data as { serverEntry?: PublicEncryptedPasswordEntry })?.serverEntry;
+    throw new ApiClientError(msg, res.status, code, {
+      retryAfterSeconds:
+        Number.isFinite(retryAfterNum) && retryAfterNum > 0 ? retryAfterNum : undefined,
+      serverEntry,
+    });
   }
   return data as T;
 }
 
+export type UploadUrlResponse =
+  | {
+      alreadyCompleted: true;
+      mediaId: string;
+      item: PublicMediaItem;
+    }
+  | {
+      alreadyCompleted?: false;
+      mediaId: string;
+      uploadUrl: string;
+      thumbUploadUrl: string | null;
+      expiresInSeconds: number;
+    };
+
 export async function requestUploadUrl(
   user: User,
   payload: {
+    mediaId?: string;
     fileName: string;
     mimeType: string;
     fileSize: number;
@@ -57,16 +150,22 @@ export async function requestUploadUrl(
     durationMs?: number;
     thumbSize?: number;
   }
-): Promise<{
-  mediaId: string;
-  uploadUrl: string;
-  thumbUploadUrl: string | null;
-  expiresInSeconds: number;
-}> {
-  const res = await fetch('/api/media/upload-url', {
+): Promise<UploadUrlResponse> {
+  const res = await fetchWithTimeout('/api/media/upload-url', {
     method: 'POST',
     headers: await authHeaders(user, true),
     body: JSON.stringify(payload),
+  });
+  return parseApiResponse(res);
+}
+
+export async function abortPendingUpload(
+  user: User,
+  mediaId: string
+): Promise<{ aborted: boolean; mediaId: string }> {
+  const res = await fetchWithTimeout(`/api/media/pending/${encodeURIComponent(mediaId)}`, {
+    method: 'DELETE',
+    headers: await authHeaders(user),
   });
   return parseApiResponse(res);
 }
@@ -75,7 +174,7 @@ export async function completeUpload(
   user: User,
   payload: { mediaId: string; uploadedThumb?: boolean }
 ): Promise<{ item: PublicMediaItem }> {
-  const res = await fetch('/api/media/complete', {
+  const res = await fetchWithTimeout('/api/media/complete', {
     method: 'POST',
     headers: await authHeaders(user, true),
     body: JSON.stringify(payload),
@@ -100,7 +199,7 @@ export async function listMedia(
   if (params.cursor) qs.set('cursor', params.cursor);
   if (params.limit) qs.set('limit', String(params.limit));
 
-  const res = await fetch(`/api/media?${qs.toString()}`, {
+  const res = await fetchWithTimeout(`/api/media?${qs.toString()}`, {
     method: 'GET',
     headers: await authHeaders(user),
   });
@@ -279,16 +378,21 @@ export async function verifyUserSession(
   user: User,
   forceRefresh = false
 ): Promise<
-  | { ok: true; uid: string; email: string | null }
+  | { ok: true; uid: string; email: string | null; serverTimeMs: number | null }
   | { ok: false; status: number; code: string; message: string }
 > {
   const token = await user.getIdToken(forceRefresh);
-  const res = await fetch('/api/user/verify', {
+  const res = await fetchWithTimeout('/api/user/verify', {
     method: 'GET',
     headers: {
       Authorization: `Bearer ${token}`,
     },
+    timeoutMs: 12_000,
   });
+  const dateHeader = res.headers.get('Date');
+  const parsedDate = dateHeader ? Date.parse(dateHeader) : NaN;
+  const serverTimeMs = Number.isFinite(parsedDate) ? parsedDate : null;
+
   const data = (await res.json().catch(() => ({}))) as {
     verified?: boolean;
     uid?: string;
@@ -296,7 +400,7 @@ export async function verifyUserSession(
     error?: { code?: string; message?: string };
   };
   if (res.ok && data.verified === true && typeof data.uid === 'string') {
-    return { ok: true, uid: data.uid, email: data.email ?? null };
+    return { ok: true, uid: data.uid, email: data.email ?? null, serverTimeMs };
   }
   return {
     ok: false,
@@ -591,7 +695,7 @@ export async function createEncryptedPasswordEntry(
   user: User,
   blob: { id: string; vaultId: string; iv: string; ciphertext: string; version: number }
 ): Promise<{ entry: PublicEncryptedPasswordEntry }> {
-  const res = await fetch('/api/passwords', {
+  const res = await fetchWithTimeout('/api/passwords', {
     method: 'POST',
     headers: await authHeaders(user, true),
     body: JSON.stringify(blob),
@@ -602,9 +706,15 @@ export async function createEncryptedPasswordEntry(
 export async function updateEncryptedPasswordEntry(
   user: User,
   id: string,
-  blob: { vaultId: string; iv: string; ciphertext: string; version: number }
+  blob: {
+    vaultId: string;
+    iv: string;
+    ciphertext: string;
+    version: number;
+    expectedIv?: string;
+  }
 ): Promise<{ entry: PublicEncryptedPasswordEntry }> {
-  const res = await fetch(`/api/passwords/${encodeURIComponent(id)}`, {
+  const res = await fetchWithTimeout(`/api/passwords/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: await authHeaders(user, true),
     body: JSON.stringify(blob),
@@ -614,9 +724,16 @@ export async function updateEncryptedPasswordEntry(
 
 export async function deleteEncryptedPasswordEntry(
   user: User,
-  id: string
+  id: string,
+  epoch?: { vaultId: string; version: number }
 ): Promise<{ deleted: boolean; id: string }> {
-  const res = await fetch(`/api/passwords/${encodeURIComponent(id)}`, {
+  const qs = new URLSearchParams();
+  if (epoch) {
+    qs.set('vaultId', epoch.vaultId);
+    qs.set('version', String(epoch.version));
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await fetchWithTimeout(`/api/passwords/${encodeURIComponent(id)}${suffix}`, {
     method: 'DELETE',
     headers: await authHeaders(user),
   });
@@ -627,26 +744,52 @@ export function uploadDirectToR2(
   presignedUrl: string,
   file: Blob,
   contentType: string,
-  onProgress?: (pct: number) => void
+  onProgress?: (pct: number) => void,
+  signal?: AbortSignal
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('PUT', presignedUrl, true);
+    xhr.timeout = R2_PUT_TIMEOUT_MS;
     xhr.setRequestHeader('Content-Type', contentType);
+
+    const onAbort = () => {
+      xhr.abort();
+      reject(new R2UploadError('Upload aborted', 0, true));
+    };
+    if (signal) {
+      if (signal.aborted) {
+        reject(new R2UploadError('Upload aborted', 0, true));
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    const cleanup = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable && onProgress) {
         onProgress(Math.round((ev.loaded / ev.total) * 100));
       }
     };
     xhr.onload = () => {
+      cleanup();
       if (xhr.status >= 200 && xhr.status < 300) {
         onProgress?.(100);
         resolve();
       } else {
-        reject(new Error(`Direct R2 upload failed (HTTP ${xhr.status})`));
+        reject(new R2UploadError(`Direct R2 upload failed (HTTP ${xhr.status})`, xhr.status, false));
       }
     };
-    xhr.onerror = () => reject(new Error('Network error during direct R2 upload'));
+    xhr.onerror = () => {
+      cleanup();
+      reject(new R2UploadError('Network error during direct R2 upload', 0, true));
+    };
+    xhr.ontimeout = () => {
+      cleanup();
+      reject(new R2UploadError('Direct R2 upload timed out', 0, true));
+    };
     xhr.send(file);
   });
 }

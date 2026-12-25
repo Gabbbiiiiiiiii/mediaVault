@@ -3,15 +3,30 @@
 import dynamic from 'next/dynamic';
 import Image from 'next/image';
 import { useEffect, useRef, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  getRedirectResult,
+  onAuthStateChanged,
+  signInWithPopup,
+  type User,
+} from 'firebase/auth';
 import { LogOut, RefreshCw, ShieldAlert } from 'lucide-react';
 import { AuthGate } from '@/components/AuthGate';
+import { usePwa } from '@/components/PwaProvider';
 import { verifyUserSession } from '@/lib/api-client';
 import {
   getFirebaseClientAuth,
   googleProvider,
   isFirebaseConfigured,
 } from '@/lib/firebase-client';
+import { purgeOtherUsersOfflineData, wipeAllOfflineData } from '@/lib/offline-db';
+import {
+  canEnterOfflineSession,
+  classifyAuthFailure,
+  publishOfflineBroadcast,
+  recordOfflineSession,
+  signOutAndWipeAll,
+  subscribeOfflineBroadcast,
+} from '@/lib/offline-session';
 
 // Code-split VaultDashboard so blocked admin accounts never download User Vault JS chunks
 const VaultDashboard = dynamic(
@@ -30,9 +45,11 @@ type UserRoleState = 'idle' | 'checking' | 'user' | 'denied' | 'error';
 
 export default function HomePage() {
   const configured = isFirebaseConfigured();
+  const { warmServiceWorkerShell } = usePwa();
   const [user, setUser] = useState<User | null>(null);
   const [ready, setReady] = useState(!configured);
   const [roleState, setRoleState] = useState<UserRoleState>('idle');
+  const [isOfflineSession, setIsOfflineSession] = useState(false);
   const [roleError, setRoleError] = useState<string | null>(null);
   const [signInError, setSignInError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -40,23 +57,46 @@ export default function HomePage() {
 
   // Tracks explicit sign-in attempts initiated on / so admin accounts are immediately signed out
   const userSignInAttemptRef = useRef(false);
+  const hadActiveUserRef = useRef(false);
 
   useEffect(() => {
     if (!configured) return;
     const auth = getFirebaseClientAuth();
+    // Resolve any pending redirect sign-in on mobile standalone PWAs
+    void getRedirectResult(auth).catch(() => undefined);
+
     const unsub = onAuthStateChanged(auth, (u) => {
       setUser(u);
       setReady(true);
       if (!u) {
+        if (hadActiveUserRef.current) {
+          hadActiveUserRef.current = false;
+          void wipeAllOfflineData();
+        }
         setRoleState('idle');
+        setIsOfflineSession(false);
         setRoleError(null);
       } else {
+        hadActiveUserRef.current = true;
         setRoleState('checking');
         setRoleError(null);
       }
     });
     return () => unsub();
   }, [configured]);
+
+  useEffect(() => {
+    return subscribeOfflineBroadcast((msg) => {
+      if (msg.type === 'LOCK_AND_WIPE') {
+        setIsOfflineSession(false);
+        if (msg.reason) {
+          setSignInError(msg.reason);
+        }
+      } else if (msg.type === 'SESSION_VERIFIED' && msg.ok && user && msg.userId === user.uid) {
+        setIsOfflineSession(false);
+      }
+    });
+  }, [user]);
 
   useEffect(() => {
     if (!user) return;
@@ -69,9 +109,25 @@ export default function HomePage() {
         userSignInAttemptRef.current = false;
 
         if (res.ok) {
+          await purgeOtherUsersOfflineData(res.uid);
+          await recordOfflineSession({
+            uid: res.uid,
+            email: res.email,
+            serverTimeMs: res.serverTimeMs,
+          });
+          if (cancelled) return;
+          warmServiceWorkerShell();
+          setIsOfflineSession(false);
           setRoleState('user');
           setSignInError(null);
           return;
+        }
+
+        // Hard auth / role denial: broadcast cross-tab lock and wipe all offline storage immediately
+        if (res.status === 401 || res.status === 403) {
+          publishOfflineBroadcast({ type: 'LOCK_AND_WIPE' });
+          await wipeAllOfflineData();
+          if (cancelled) return;
         }
 
         // Strict mutual exclusion: if an admin account attempts to sign in on /, sign out immediately
@@ -81,10 +137,15 @@ export default function HomePage() {
               ? res.message
               : 'Access denied: Administrator accounts are restricted to the Admin Portal and cannot sign in to the User Vault.'
           );
-          const auth = getFirebaseClientAuth();
-          await signOut(auth).catch(() => {
+          await signOutAndWipeAll().catch(() => {
             if (!cancelled) setRoleState('denied');
           });
+          return;
+        }
+
+        if (res.status === 401) {
+          setSignInError('Your session expired or was revoked. Please sign in again.');
+          await signOutAndWipeAll();
           return;
         }
 
@@ -96,9 +157,38 @@ export default function HomePage() {
           setRoleState('error');
         }
       })
-      .catch(() => {
+      .catch(async (err: unknown) => {
         if (cancelled) return;
         userSignInAttemptRef.current = false;
+
+        const failureClass = classifyAuthFailure(err);
+
+        // Hard Firebase token revocation / disabled account must NEVER fall back to offline mode
+        if (failureClass === 'hard_auth_rejected') {
+          setSignInError(
+            'Your account session was revoked or disabled. Local offline data has been cleared.'
+          );
+          await signOutAndWipeAll();
+          return;
+        }
+
+        // Genuine network failure: allow Offline Vault Mode ONLY for previously server-verified standard users
+        if (failureClass === 'network_offline') {
+          const allowedOffline = await canEnterOfflineSession(user);
+          if (cancelled) return;
+          if (allowedOffline) {
+            setIsOfflineSession(true);
+            setRoleState('user');
+            setRoleError(null);
+            return;
+          }
+          setRoleError(
+            'You are currently offline. Connect to the internet once to verify your account and enable offline vault mode.'
+          );
+          setRoleState('error');
+          return;
+        }
+
         setRoleError('Could not reach the server to verify your account access.');
         setRoleState('error');
       });
@@ -106,7 +196,7 @@ export default function HomePage() {
     return () => {
       cancelled = true;
     };
-  }, [user, retryTick]);
+  }, [user, retryTick, warmServiceWorkerShell]);
 
   async function handleSwitchToUserAccount() {
     if (!configured || busy) return;
@@ -115,7 +205,7 @@ export default function HomePage() {
     userSignInAttemptRef.current = true;
     try {
       const auth = getFirebaseClientAuth();
-      await signOut(auth);
+      await signOutAndWipeAll();
       await signInWithPopup(auth, googleProvider);
     } catch (err: unknown) {
       userSignInAttemptRef.current = false;
@@ -156,7 +246,7 @@ export default function HomePage() {
     );
   }
 
-  // Strict block: Administrator account (or verification failure) must NEVER mount VaultDashboard
+  // Strict block: Administrator account (or unverified offline failure) must NEVER mount VaultDashboard
   if (roleState !== 'user') {
     return (
       <div className="relative isolate flex min-h-screen items-center justify-center overflow-hidden bg-[#06080f] px-6 py-12 text-slate-100">
@@ -212,7 +302,7 @@ export default function HomePage() {
             )}
             <button
               type="button"
-              onClick={() => void signOut(getFirebaseClientAuth())}
+              onClick={() => void signOutAndWipeAll()}
               className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-800 px-4 py-2.5 text-xs font-medium text-slate-300 transition hover:bg-slate-900 hover:text-white"
             >
               <LogOut className="h-3.5 w-3.5" />
@@ -224,5 +314,12 @@ export default function HomePage() {
     );
   }
 
-  return <VaultDashboard key={user.uid} user={user} />;
+  return (
+    <VaultDashboard
+      key={user.uid}
+      user={user}
+      isOfflineSession={isOfflineSession}
+      onOnlineVerified={() => setIsOfflineSession(false)}
+    />
+  );
 }

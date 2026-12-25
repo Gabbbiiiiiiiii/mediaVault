@@ -102,6 +102,16 @@ export class EntryIdConflictError extends Error {
   }
 }
 
+export class EntryVersionConflictError extends Error {
+  readonly serverEntry: PasswordEntryRow;
+
+  constructor(serverEntry: PasswordEntryRow) {
+    super('Password entry was updated on another device');
+    this.name = 'EntryVersionConflictError';
+    this.serverEntry = serverEntry;
+  }
+}
+
 export class IvReuseError extends Error {
   constructor() {
     super('Duplicate encryption nonce (IV) rejected');
@@ -223,6 +233,12 @@ export interface PasswordEntryUpdateInput {
   iv: string;
   ciphertext: string;
   version: number;
+  expectedIv?: string;
+}
+
+export interface PasswordDeleteEpoch {
+  vaultId: string;
+  version: number;
 }
 
 export interface PasswordVaultSnapshot {
@@ -283,7 +299,7 @@ export interface PasswordRepository {
     entryId: string,
     input: PasswordEntryUpdateInput
   ): Promise<PasswordEntryRow | null>;
-  deleteEntry(userId: string, entryId: string): Promise<boolean>;
+  deleteEntry(userId: string, entryId: string, epoch?: PasswordDeleteEpoch): Promise<boolean>;
 }
 
 function getPgErrorInfo(err: unknown): { code?: string; constraint?: string } {
@@ -1117,6 +1133,33 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
           throw new IvReuseError();
         }
 
+        // Idempotent retry support: if a dropped-response POST already landed with identical ciphertext+IV
+        const [existingById] = await tx
+          .select()
+          .from(passwordEntries)
+          .where(
+            and(
+              eq(passwordEntries.id, input.id),
+              eq(passwordEntries.userId, userId),
+              eq(passwordEntries.vaultId, input.vaultId)
+            )
+          )
+          .limit(1);
+
+        if (existingById) {
+          if (
+            existingById.iv === input.iv &&
+            existingById.ciphertext === input.ciphertext &&
+            existingById.version === input.version
+          ) {
+            return existingById;
+          }
+          if (existingById.iv === input.iv) {
+            throw new IvReuseError();
+          }
+          throw new EntryIdConflictError();
+        }
+
         const [countRow] = await tx
           .select({ count: sql<number>`COUNT(*)::int` })
           .from(passwordEntries)
@@ -1183,7 +1226,7 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
         }
 
         const [existing] = await tx
-          .select({ id: passwordEntries.id, iv: passwordEntries.iv })
+          .select()
           .from(passwordEntries)
           .where(
             and(
@@ -1197,8 +1240,19 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
         if (!existing) {
           return null;
         }
+        // Idempotent retry support: identical encrypted payload after dropped HTTP response
+        if (
+          existing.iv === input.iv &&
+          existing.ciphertext === input.ciphertext &&
+          existing.version === input.version
+        ) {
+          return existing;
+        }
         if (existing.iv === input.iv) {
           throw new IvReuseError();
+        }
+        if (input.expectedIv && existing.iv !== input.expectedIv) {
+          throw new EntryVersionConflictError(existing);
         }
 
         try {
@@ -1230,7 +1284,39 @@ export function createPasswordRepo(db: VaultDatabase = getDb()): PasswordReposit
       });
     },
 
-    async deleteEntry(userId, entryId) {
+    async deleteEntry(userId, entryId, epoch) {
+      if (epoch) {
+        return db.transaction(async (tx) => {
+          const configLock = await tx.execute<{
+            user_id: string;
+            vault_id: string;
+            version: number;
+          }>(
+            sql`SELECT user_id, vault_id, version FROM password_vault_configs WHERE user_id = ${userId} FOR UPDATE`
+          );
+          const cfg = configLock.rows[0];
+          if (!cfg) {
+            throw new VaultNotConfiguredError();
+          }
+          if (cfg.vault_id !== epoch.vaultId || cfg.version !== epoch.version) {
+            throw new VaultEpochMismatchError();
+          }
+
+          const deleted = await tx
+            .delete(passwordEntries)
+            .where(
+              and(
+                eq(passwordEntries.id, entryId),
+                eq(passwordEntries.userId, userId),
+                eq(passwordEntries.vaultId, epoch.vaultId)
+              )
+            )
+            .returning({ id: passwordEntries.id });
+
+          return deleted.length > 0;
+        });
+      }
+
       const deleted = await db
         .delete(passwordEntries)
         .where(and(eq(passwordEntries.id, entryId), eq(passwordEntries.userId, userId)))

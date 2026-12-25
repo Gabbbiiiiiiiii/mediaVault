@@ -1,5 +1,6 @@
-import type { Metadata } from 'next';
+import type { Metadata, Viewport } from 'next';
 import { JetBrains_Mono, Plus_Jakarta_Sans } from 'next/font/google';
+import { PwaProvider } from '@/components/PwaProvider';
 import './globals.css';
 
 const plusJakarta = Plus_Jakarta_Sans({
@@ -26,10 +27,32 @@ const r2PreconnectOrigin = (() => {
   }
 })();
 
+export const viewport: Viewport = {
+  width: 'device-width',
+  initialScale: 1,
+  viewportFit: 'cover',
+  themeColor: '#06080f',
+  colorScheme: 'dark',
+};
+
 export const metadata: Metadata = {
+  applicationName: 'MediaVault',
   title: 'MediaVault — Private Cloud Media Storage',
   description:
-    'Encrypted-in-transit, strictly private vault for millions of images, videos, and files.',
+    'Encrypted-in-transit, strictly private offline-capable vault for millions of images, videos, files, and zero-knowledge passwords.',
+  appleWebApp: {
+    capable: true,
+    statusBarStyle: 'black-translucent',
+    title: 'MediaVault',
+  },
+  icons: {
+    icon: [
+      { url: '/icon.svg', type: 'image/svg+xml' },
+      { url: '/icons/icon-192.png', sizes: '192x192', type: 'image/png' },
+      { url: '/icons/icon-512.png', sizes: '512x512', type: 'image/png' },
+    ],
+    apple: [{ url: '/icons/apple-touch-icon.png', sizes: '180x180', type: 'image/png' }],
+  },
 };
 
 export default function RootLayout({
@@ -48,7 +71,7 @@ export default function RootLayout({
         ) : null}
       </head>
       <body className="min-h-screen bg-[#06080f] font-sans text-slate-100 antialiased selection:bg-indigo-500/30 selection:text-indigo-100">
-        {children}
+        <PwaProvider>{children}</PwaProvider>
       </body>
     </html>
   );

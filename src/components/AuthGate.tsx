@@ -16,9 +16,11 @@ import {
   Lock,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
   Sparkles,
 } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
+import { usePwa } from './PwaProvider';
 import {
   getFirebaseClientAuth,
   googleProvider,
@@ -168,7 +170,10 @@ function mapFirebaseAuthError(err: unknown): string | null {
     return null;
   }
   if (code === 'auth/popup-blocked') {
-    return 'Your browser blocked the Google sign-in window. Please allow popups for this site and try again.';
+    return 'Your browser blocked the Google sign-in window. Please allow popups for this site (or open in Safari/Chrome if using an iOS Home Screen app) and try again.';
+  }
+  if (code === 'auth/operation-not-supported-in-this-environment') {
+    return 'Google sign-in popup is unavailable in this browser context. Please allow cookies/popups or sign in via Safari/Chrome.';
   }
   if (code === 'auth/unauthorized-domain') {
     return 'This domain is not yet authorized in Firebase Authentication settings.';
@@ -191,6 +196,7 @@ export function AuthGate({
   onSignInCancel,
 }: AuthGateProps = {}) {
   const configured = isFirebaseConfigured();
+  const { isInstalled, isOnline, openInstallModal } = usePwa();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<DemoTab>('pipeline');
@@ -306,15 +312,25 @@ export function AuthGate({
           </div>
         </Link>
 
-        <div className="flex items-center gap-3">
-          <span className="hidden items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-slate-300 backdrop-blur-md md:inline-flex">
+        <div className="flex items-center gap-2.5">
+          {!isInstalled ? (
+            <button
+              type="button"
+              onClick={openInstallModal}
+              className="inline-flex items-center gap-1.5 rounded-full border border-indigo-400/30 bg-indigo-500/15 px-3.5 py-2 text-xs font-medium text-indigo-100 backdrop-blur-md transition hover:border-indigo-300/50 hover:bg-indigo-500/25 active:scale-[0.98]"
+            >
+              <Smartphone className="h-3.5 w-3.5 text-indigo-300" />
+              <span>Get Mobile App</span>
+            </button>
+          ) : null}
+          <span className="hidden items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-slate-300 backdrop-blur-md lg:inline-flex">
             <ShieldCheck className="h-3.5 w-3.5 text-indigo-400" />
             Hardened with system-security-master
           </span>
           {configured ? (
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || !isOnline}
               onClick={() => void handleGoogleSignIn()}
               className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 px-4 py-2 text-xs font-medium text-white backdrop-blur-md transition hover:border-white/25 hover:bg-white/15 active:scale-[0.98] disabled:opacity-50"
             >
@@ -642,7 +658,7 @@ export function AuthGate({
                 <div className="mt-7 space-y-4">
                   <button
                     type="button"
-                    disabled={busy}
+                    disabled={busy || !isOnline}
                     onClick={() => void handleGoogleSignIn()}
                     className="group relative flex w-full items-center justify-center gap-3 rounded-xl bg-white px-5 py-3.5 text-sm font-semibold text-slate-950 shadow-[0_12px_36px_rgba(255,255,255,0.16)] transition hover:bg-slate-100 hover:shadow-[0_14px_42px_rgba(99,102,241,0.32)] active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60"
                   >
@@ -651,11 +667,28 @@ export function AuthGate({
                     ) : (
                       GOOGLE_MARK
                     )}
-                    <span>{busy ? 'Opening Google Sign-In…' : 'Continue with Google'}</span>
-                    {!busy ? (
+                    <span>
+                      {!isOnline
+                        ? 'Connect to internet for first-time sign-in'
+                        : busy
+                          ? 'Opening Google Sign-In…'
+                          : 'Continue with Google'}
+                    </span>
+                    {!busy && isOnline ? (
                       <ArrowRight className="h-4 w-4 text-slate-500 transition-transform group-hover:translate-x-0.5 group-hover:text-slate-950" />
                     ) : null}
                   </button>
+
+                  {!isInstalled ? (
+                    <button
+                      type="button"
+                      onClick={openInstallModal}
+                      className="flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-400/25 bg-indigo-500/10 px-4 py-2.5 text-xs font-medium text-indigo-200 transition hover:border-indigo-300/45 hover:bg-indigo-500/20"
+                    >
+                      <Smartphone className="h-4 w-4 text-indigo-300" />
+                      Install Mobile App (Android &amp; iOS · Works Offline)
+                    </button>
+                  ) : null}
 
                   {displayedError ? (
                     <div

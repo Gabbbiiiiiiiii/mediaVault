@@ -12,6 +12,7 @@ import {
 import {
   createMediaRepo,
   QuotaExceededError,
+  UploadIdConflictError,
   type MediaRepository,
 } from './media-repo';
 import { getR2Storage, type R2Storage } from './r2';
@@ -156,6 +157,9 @@ function handleUnexpectedError(err: unknown) {
       'Your storage quota is full. Delete files from Trash to free up space.'
     );
   }
+  if (err instanceof UploadIdConflictError) {
+    return apiError(409, 'UPLOAD_ID_CONFLICT', err.message);
+  }
   // Never expose stack traces, SQL errors, or internal infrastructure details
   console.error('[MediaVault API Error]', err instanceof Error ? err.message : 'Unknown error');
   return apiError(500, 'INTERNAL_ERROR', 'Something went wrong');
@@ -188,7 +192,8 @@ export async function handleUploadUrl(
       return apiError(422, 'VALIDATION_ERROR', parsed.error.issues[0]?.message ?? 'Invalid upload parameters');
     }
 
-    const { fileName, mimeType, fileSize, width, height, durationMs, thumbSize } = parsed.data;
+    const { mediaId, fileName, mimeType, fileSize, width, height, durationMs, thumbSize } =
+      parsed.data;
     const category = classifyMime(mimeType);
     if (!category) {
       return apiError(422, 'UNSUPPORTED_MEDIA_TYPE', 'File type is not allowed');
@@ -198,6 +203,7 @@ export async function handleUploadUrl(
 
     const safeDisplayName = sanitizeFileName(fileName);
     const pending = await deps.repo.reserveUpload(gate.user.uid, {
+      mediaId,
       originalName: safeDisplayName,
       mimeType,
       category,
@@ -207,6 +213,34 @@ export async function handleUploadUrl(
       durationMs,
       hasClientThumb: Boolean(thumbSize),
     });
+
+    // Idempotent recovery: if an offline retry references an upload that already completed on the server
+    if (pending.status !== 'pending') {
+      const verifiedMime = pending.verifiedMime ?? pending.mimeType;
+      let thumbnailUrl: string | null = null;
+      if (pending.thumbR2Key) {
+        thumbnailUrl = await deps.r2.createPresignedGetUrl({
+          key: pending.thumbR2Key,
+          fileName: `${pending.id}.webp`,
+          verifiedMime: 'image/webp',
+          forceAttachment: false,
+          expiresIn: 600,
+        });
+      } else if (pending.category === 'image' && isSafeInlineMime(verifiedMime)) {
+        thumbnailUrl = await deps.r2.createPresignedGetUrl({
+          key: pending.r2Key,
+          fileName: pending.originalName,
+          verifiedMime,
+          forceAttachment: false,
+          expiresIn: 600,
+        });
+      }
+      return privateJson({
+        alreadyCompleted: true,
+        mediaId: pending.id,
+        item: serializeMediaItem(pending, thumbnailUrl),
+      });
+    }
 
     const [uploadUrl, thumbUploadUrl] = await Promise.all([
       deps.r2.createPresignedPutUrl({
@@ -578,6 +612,42 @@ export async function handleMutateBatch(
       updatedCount: result.updatedCount,
       items: result.items,
     });
+  } catch (err) {
+    return handleUnexpectedError(err);
+  }
+}
+
+export async function handleAbortPendingUpload(
+  req: NextRequest,
+  rawMediaId: string,
+  overrides?: HandlerDeps
+): Promise<NextResponse> {
+  try {
+    const gate = await authenticateAndLimit(req, 'mutate', overrides);
+    if (!gate.ok) return gate.error;
+
+    const idParsed = mediaIdParamSchema.safeParse(rawMediaId);
+    if (!idParsed.success) {
+      return apiError(422, 'INVALID_ID', 'Invalid media identifier');
+    }
+
+    const deps = resolveStorageDeps(overrides);
+    // Atomically remove ONLY if still `pending` BEFORE deleting R2 objects so a concurrent
+    // `/api/media/complete` promotion to `active` can never have its R2 objects destroyed.
+    const aborted = await deps.repo.abortPendingUpload(gate.user.uid, idParsed.data);
+    if (!aborted) {
+      return apiError(404, 'NOT_FOUND', 'Pending upload not found');
+    }
+
+    const r2Keys = aborted.thumbR2Key ? [aborted.r2Key, aborted.thumbR2Key] : [aborted.r2Key];
+    await deps.r2.deleteObjects(r2Keys).catch((r2Err) => {
+      console.error(
+        '[MediaVault] Failed to delete aborted pending R2 object(s):',
+        r2Err instanceof Error ? r2Err.message : 'Unknown error'
+      );
+    });
+
+    return privateJson({ aborted: true, mediaId: aborted.id });
   } catch (err) {
     return handleUnexpectedError(err);
   }

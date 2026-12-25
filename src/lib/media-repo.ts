@@ -30,6 +30,13 @@ export class QuotaExceededError extends Error {
   }
 }
 
+export class UploadIdConflictError extends Error {
+  constructor(message = 'Upload identifier conflict') {
+    super(message);
+    this.name = 'UploadIdConflictError';
+  }
+}
+
 export interface ListMediaInput {
   status: Exclude<MediaStatus, 'pending'>;
   category?: MediaCategory;
@@ -44,6 +51,7 @@ export interface ListMediaResult {
 }
 
 export interface ReserveUploadInput {
+  mediaId?: string;
   originalName: string;
   mimeType: string;
   category: MediaCategory;
@@ -89,7 +97,7 @@ export interface MediaRepository {
 export function createMediaRepo(db: VaultDatabase = getDb()): MediaRepository {
   return {
     async reserveUpload(userId, input) {
-      const mediaId = crypto.randomUUID();
+      const mediaId = input.mediaId ?? crypto.randomUUID();
       const r2Key = buildR2Key(userId, mediaId, 'original');
       const thumbR2Key = input.hasClientThumb
         ? buildR2Key(userId, mediaId, 'thumb')
@@ -110,6 +118,39 @@ export function createMediaRepo(db: VaultDatabase = getDb()): MediaRepository {
         const locked = await tx.execute<{ used_bytes: string; quota_bytes: string }>(
           sql`SELECT used_bytes, quota_bytes FROM user_quotas WHERE user_id = ${userId} FOR UPDATE`
         );
+
+        // Idempotent retry support: reuse matching pending reservation or detect prior completion
+        if (input.mediaId) {
+          const [existing] = await tx
+            .select()
+            .from(mediaItems)
+            .where(eq(mediaItems.id, mediaId))
+            .limit(1);
+
+          if (existing) {
+            if (existing.userId !== userId) {
+              throw new UploadIdConflictError();
+            }
+            if (existing.status !== 'pending') {
+              return existing;
+            }
+            if (existing.fileSize !== input.fileSize || existing.mimeType !== input.mimeType) {
+              throw new UploadIdConflictError(
+                'Pending upload metadata does not match reserved upload'
+              );
+            }
+            if (thumbR2Key && !existing.thumbR2Key) {
+              const [updated] = await tx
+                .update(mediaItems)
+                .set({ thumbR2Key, updatedAt: new Date() })
+                .where(and(eq(mediaItems.id, mediaId), eq(mediaItems.userId, userId)))
+                .returning();
+              return updated ?? existing;
+            }
+            return existing;
+          }
+        }
+
         const quotaRow = locked.rows[0];
         const usedBytes = Number(quotaRow?.used_bytes ?? 0);
         const quotaBytes = Number(quotaRow?.quota_bytes ?? defaultQuota);

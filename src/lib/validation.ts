@@ -16,6 +16,7 @@ export function getDefaultUserQuotaBytes(): number {
 
 export const uploadUrlRequestSchema = z
   .object({
+    mediaId: z.string().uuid().optional(),
     fileName: z.string().trim().min(1).max(255),
     mimeType: z
       .string()
@@ -379,8 +380,14 @@ export const passwordEntryUpdateSchema = z
     iv: base64IvSchema,
     ciphertext: base64CiphertextSchema,
     version: z.union([z.literal(1), z.literal(2)]),
+    expectedIv: base64IvSchema.optional(),
   })
   .strict();
+
+export const passwordDeleteQuerySchema = z.object({
+  vaultId: z.string().uuid().optional(),
+  version: z.coerce.number().int().min(1).max(2).optional(),
+});
 
 export const passwordVaultResetSchema = z
   .object({
