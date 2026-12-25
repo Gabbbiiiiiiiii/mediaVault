@@ -2506,28 +2506,30 @@ export function PasswordVault({
   }
 
   return (
-    <div className="mx-auto max-w-5xl space-y-6">
+    <div className="mx-auto w-full min-w-0 max-w-5xl space-y-5 sm:space-y-6">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="space-y-1">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <h2 className="text-xl font-semibold tracking-tight text-white">Password Vault</h2>
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-[11px] font-medium text-emerald-300">
-              <ShieldCheck className="h-3.5 w-3.5" />
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-3 sm:gap-4">
+        <div className="min-w-0 space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-lg font-semibold tracking-tight text-white sm:text-xl">
+              Password Vault
+            </h2>
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-[10px] font-medium text-emerald-300 sm:text-[11px]">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
               Zero-Knowledge AES-256-GCM
             </span>
             {!isOnline ? (
-              <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-200">
-                <CloudOff className="h-3 w-3" />
+              <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-medium text-amber-200 sm:text-[11px]">
+                <CloudOff className="h-3 w-3 shrink-0" />
                 Offline Mode
               </span>
             ) : hasOfflineCache ? (
-              <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-0.5 text-[11px] font-medium text-sky-200">
+              <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-2.5 py-0.5 text-[10px] font-medium text-sky-200 sm:text-[11px]">
                 Offline Ready
               </span>
             ) : null}
           </div>
-          <p className="text-xs text-slate-400">
+          <p className="text-xs leading-relaxed text-slate-400">
             Save your Facebook, Google, banking, and work passwords securely—encrypted in your
             browser with non-destructive Master Passphrase recovery.
           </p>
@@ -2538,9 +2540,9 @@ export function PasswordVault({
             <button
               type="button"
               onClick={openAddModal}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3 py-2 text-xs font-semibold text-white transition hover:bg-indigo-500 sm:px-3.5"
             >
-              <Plus className="h-4 w-4" />
+              <Plus className="h-4 w-4 shrink-0" />
               Add Password
             </button>
             {config?.version === 2 ? (
@@ -2551,7 +2553,7 @@ export function PasswordVault({
                 onClick={() => void openRecoverySettingsModal('update_recovery')}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-45"
               >
-                <Smartphone className="h-3.5 w-3.5 text-emerald-300" />
+                <Smartphone className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
                 {config.totpEnabled ? 'Recovery & 2FA' : 'Link Authenticator'}
               </button>
             ) : null}
@@ -2560,7 +2562,7 @@ export function PasswordVault({
               onClick={() => lockVault('Password Vault locked.')}
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-slate-800"
             >
-              <Lock className="h-3.5 w-3.5 text-amber-300" />
+              <Lock className="h-3.5 w-3.5 shrink-0 text-amber-300" />
               Lock Vault
             </button>
           </div>
@@ -2595,7 +2597,7 @@ export function PasswordVault({
 
       {/* STATE 1: First-time 2-Step Setup Wizard (v2 Envelope Encryption + Recovery Question + Optional Microsoft Authenticator) */}
       {!configured ? (
-        <div className="mx-auto max-w-xl rounded-3xl border border-slate-800 bg-slate-950/90 p-7 shadow-2xl">
+        <div className="mx-auto w-full min-w-0 max-w-xl rounded-3xl border border-slate-800 bg-slate-950/90 p-5 shadow-2xl sm:p-7">
           <div className="flex items-center justify-between">
             <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-indigo-400/30 bg-indigo-500/15 text-indigo-300">
               {setupStep === 1 ? <KeyRound className="h-6 w-6" /> : <ShieldCheck className="h-6 w-6" />}
@@ -2853,15 +2855,15 @@ export function PasswordVault({
                           size={156}
                           label="Microsoft Authenticator QR code"
                         />
-                        <div className="min-w-0 flex-1 space-y-2 text-[11px] text-slate-300">
+                        <div className="w-full min-w-0 flex-1 space-y-2 text-[11px] text-slate-300">
                           <p className="font-medium text-white">How to link Microsoft Authenticator:</p>
                           <ol className="list-decimal space-y-1 pl-4 text-slate-400">
                             <li>Open <strong className="text-slate-200">Microsoft Authenticator</strong> on your phone.</li>
                             <li>Tap <strong className="text-slate-200">+</strong> → <strong className="text-slate-200">Other account (Google, Facebook, etc.)</strong>.</li>
                             <li>Scan this QR code (or enter the manual key below).</li>
                           </ol>
-                          <div className="flex items-center gap-1.5 pt-1">
-                            <code className="flex-1 truncate rounded-lg border border-slate-800 bg-black/50 px-2 py-1 font-mono text-[10px] text-emerald-300">
+                          <div className="flex min-w-0 items-center gap-1.5 pt-1">
+                            <code className="min-w-0 flex-1 truncate rounded-lg border border-slate-800 bg-black/50 px-2 py-1 font-mono text-[10px] text-emerald-300">
                               {enrollment.totpSecretBase32}
                             </code>
                             <button
@@ -2928,7 +2930,7 @@ export function PasswordVault({
         </div>
       ) : !vaultKey ? (
         /* STATE 2: Locked Vault (Unlock / Non-Destructive Reset / Emergency Wipe) */
-        <div className="mx-auto max-w-xl rounded-3xl border border-slate-800 bg-slate-950/90 p-7 shadow-2xl">
+        <div className="mx-auto w-full min-w-0 max-w-xl rounded-3xl border border-slate-800 bg-slate-950/90 p-5 shadow-2xl sm:p-7">
           {lockedMode === 'unlock' ? (
             <>
               <div className="flex items-center justify-between">
@@ -3054,7 +3056,7 @@ export function PasswordVault({
                       <div
                         role="tablist"
                         aria-label="Choose verification method"
-                        className="grid grid-cols-2 gap-2 rounded-2xl border border-slate-800 bg-slate-900/70 p-1.5"
+                        className="grid grid-cols-1 gap-1.5 rounded-2xl border border-slate-800 bg-slate-900/70 p-1.5 min-[380px]:grid-cols-2 min-[380px]:gap-2"
                       >
                         <button
                           type="button"
@@ -3358,7 +3360,7 @@ export function PasswordVault({
         </div>
       ) : (
         /* STATE 3: Unlocked Password Manager */
-        <div className="space-y-5">
+        <div className="min-w-0 space-y-4 sm:space-y-5">
           {/* Legacy v1 Vault Upgrade Banner */}
           {config && config.version === 1 ? (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-100">
@@ -3473,8 +3475,8 @@ export function PasswordVault({
           ) : null}
 
           {/* Search & Category Filter */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="relative min-w-[220px] flex-1">
+          <div className="flex min-w-0 flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-3">
+            <div className="relative w-full min-w-0 sm:min-w-[220px] sm:flex-1">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
               <input
                 type="search"
@@ -3488,7 +3490,7 @@ export function PasswordVault({
 
             <div className="flex flex-wrap items-center gap-1.5">
               {items.length > 0 ? (
-                <span className="mr-1 rounded-full border border-slate-800 bg-slate-950 px-2.5 py-1 font-mono text-[11px] text-slate-400">
+                <span className="mr-0.5 rounded-full border border-slate-800 bg-slate-950 px-2.5 py-1 font-mono text-[11px] text-slate-400">
                   {items.length} {items.length === 1 ? 'service' : 'services'} ·{' '}
                   {totalAccountCount} {totalAccountCount === 1 ? 'account' : 'accounts'}
                 </span>
@@ -3498,7 +3500,7 @@ export function PasswordVault({
                   key={cat.id}
                   type="button"
                   onClick={() => setCategoryFilter(cat.id)}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition sm:px-3 ${
                     categoryFilter === cat.id
                       ? 'bg-slate-200 text-slate-950'
                       : 'bg-slate-900 text-slate-400 hover:bg-slate-800 hover:text-slate-200'
@@ -3534,7 +3536,7 @@ export function PasswordVault({
               ) : null}
             </div>
           ) : (
-            <div className="grid gap-4 md:grid-cols-2">
+            <div className="grid w-full min-w-0 grid-cols-1 gap-3.5 sm:gap-4 md:grid-cols-2">
               {filteredItems.map((item) => {
                 const activeAccount = resolveActiveAccount(item, activeAccountByEntry, search);
                 const revealKey = `${item.id}:${activeAccount.id}`;
@@ -3550,17 +3552,17 @@ export function PasswordVault({
                 return (
                   <div
                     key={item.id}
-                    className="flex flex-col justify-between rounded-2xl border border-slate-800 bg-slate-950/85 p-5 transition hover:border-slate-700"
+                    className="flex w-full min-w-0 max-w-full flex-col justify-between overflow-hidden rounded-2xl border border-slate-800 bg-slate-950/85 p-4 transition hover:border-slate-700 sm:p-5"
                   >
-                    <div>
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex min-w-0 items-center gap-3">
-                          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-indigo-500/25 bg-indigo-500/15 text-sm font-bold uppercase text-indigo-200">
+                    <div className="min-w-0">
+                      <div className="flex min-w-0 items-start justify-between gap-2 sm:gap-3">
+                        <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3">
+                          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-indigo-500/25 bg-indigo-500/15 text-sm font-bold uppercase text-indigo-200 sm:h-10 sm:w-10">
                             {(item.title.trim()[0] ?? '?').toUpperCase()}
                           </div>
-                          <div className="min-w-0">
+                          <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <h3 className="truncate text-sm font-semibold text-white">
+                              <h3 className="max-w-full truncate text-sm font-semibold text-white">
                                 {item.title}
                               </h3>
                               <span
@@ -3595,9 +3597,9 @@ export function PasswordVault({
                                 href={safeHref}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="mt-0.5 inline-flex max-w-full items-center gap-1 truncate text-[11px] text-indigo-400 hover:text-indigo-300"
+                                className="mt-0.5 flex min-w-0 max-w-full items-center gap-1 text-[11px] text-indigo-400 hover:text-indigo-300"
                               >
-                                <span className="truncate">{item.website}</span>
+                                <span className="min-w-0 truncate">{item.website}</span>
                                 <ExternalLink className="h-3 w-3 shrink-0" />
                               </a>
                             ) : item.website ? (
@@ -3608,7 +3610,7 @@ export function PasswordVault({
                           </div>
                         </div>
 
-                        <div className="flex shrink-0 items-center gap-1">
+                        <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
                           {!item.decryptionError ? (
                             <>
                               <button
@@ -3649,13 +3651,13 @@ export function PasswordVault({
                       </div>
 
                       {!item.decryptionError ? (
-                        <div className="mt-4 space-y-2.5">
-                          {/* Compact Account Switcher Pills (only shown when a card has 2+ accounts) */}
+                        <div className="mt-3.5 min-w-0 space-y-2.5 sm:mt-4">
+                          {/* Compact Account Switcher Pills (scrolls strictly inside the card) */}
                           {accountCount > 1 ? (
                             <div
                               role="tablist"
                               aria-label={`${item.title} accounts`}
-                              className="flex items-center gap-1.5 overflow-x-auto pb-0.5"
+                              className="flex w-full min-w-0 max-w-full items-center gap-1.5 overflow-x-auto pb-1 [overscroll-behavior-x:contain]"
                             >
                               {item.accounts.map((acc, idx) => {
                                 const isActive = acc.id === activeAccount.id;
@@ -3673,7 +3675,7 @@ export function PasswordVault({
                                         : pillText
                                     }
                                     onClick={() => selectCardAccount(item.id, acc.id)}
-                                    className={`max-w-[165px] shrink-0 truncate rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                                    className={`max-w-[140px] shrink-0 truncate rounded-lg border px-2.5 py-1 text-[11px] font-medium transition sm:max-w-[165px] ${
                                       isActive
                                         ? 'border-indigo-400/60 bg-indigo-500/20 text-indigo-100'
                                         : 'border-slate-800 bg-slate-900/70 text-slate-400 hover:border-slate-700 hover:text-slate-200'
@@ -3697,14 +3699,14 @@ export function PasswordVault({
                             </div>
                           ) : null}
 
-                          <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-800/90 bg-slate-900/60 px-3 py-2">
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5">
-                                <span className="block text-[10px] uppercase tracking-wider text-slate-500">
+                          <div className="flex min-w-0 items-center justify-between gap-2 rounded-xl border border-slate-800/90 bg-slate-900/60 px-2.5 py-2 sm:px-3">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex min-w-0 items-center gap-1.5">
+                                <span className="shrink-0 text-[10px] uppercase tracking-wider text-slate-500">
                                   Email / Username
                                 </span>
                                 {activeAccount.label ? (
-                                  <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[9px] font-medium text-indigo-300">
+                                  <span className="truncate rounded bg-indigo-500/15 px-1.5 py-0.5 text-[9px] font-medium text-indigo-300">
                                     {activeAccount.label}
                                   </span>
                                 ) : null}
@@ -3718,7 +3720,7 @@ export function PasswordVault({
                               onClick={() =>
                                 void copyToClipboard(userCopyKey, activeAccount.username, false)
                               }
-                              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-slate-800 hover:text-white"
+                              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800 hover:text-white sm:px-2.5"
                             >
                               {copiedKey === userCopyKey ? (
                                 <>
@@ -3734,7 +3736,7 @@ export function PasswordVault({
                             </button>
                           </div>
 
-                          <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-800/90 bg-slate-900/60 px-3 py-2">
+                          <div className="flex min-w-0 items-center justify-between gap-2 rounded-xl border border-slate-800/90 bg-slate-900/60 px-2.5 py-2 sm:px-3">
                             <div className="min-w-0 flex-1">
                               <span className="block text-[10px] uppercase tracking-wider text-slate-500">
                                 Password
@@ -3761,12 +3763,13 @@ export function PasswordVault({
                                 onClick={() =>
                                   void copyToClipboard(pwCopyKey, activeAccount.password, true)
                                 }
-                                className="inline-flex items-center gap-1 rounded-lg border border-indigo-500/35 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/25"
+                                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-indigo-500/35 bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/25 sm:px-2.5"
                               >
                                 {copiedKey === pwCopyKey ? (
                                   <>
                                     <Check className="h-3 w-3 text-emerald-400" />
-                                    Copied (30s)
+                                    <span className="hidden min-[360px]:inline">Copied (30s)</span>
+                                    <span className="min-[360px]:hidden">Copied</span>
                                   </>
                                 ) : (
                                   <>
@@ -3779,13 +3782,13 @@ export function PasswordVault({
                           </div>
 
                           {activeAccount.notes ? (
-                            <p className="rounded-xl border border-indigo-500/20 bg-indigo-500/[0.04] px-3 py-2 text-[11px] leading-relaxed text-slate-300">
+                            <p className="break-words rounded-xl border border-indigo-500/20 bg-indigo-500/[0.04] px-3 py-2 text-[11px] leading-relaxed text-slate-300">
                               {activeAccount.notes}
                             </p>
                           ) : null}
 
                           {item.notes ? (
-                            <p className="rounded-xl border border-slate-800/70 bg-black/30 px-3 py-2 text-[11px] leading-relaxed text-slate-400">
+                            <p className="break-words rounded-xl border border-slate-800/70 bg-black/30 px-3 py-2 text-[11px] leading-relaxed text-slate-400">
                               {item.notes}
                             </p>
                           ) : null}
@@ -3794,8 +3797,8 @@ export function PasswordVault({
                     </div>
 
                     {isDeleting ? (
-                      <div className="mt-4 flex items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs">
-                        <span className="text-rose-200">
+                      <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs">
+                        <span className="min-w-0 text-rose-200">
                           {accountCount > 1
                             ? `Delete ${item.title} and all ${accountCount} accounts permanently?`
                             : 'Delete permanently?'}
@@ -3833,9 +3836,9 @@ export function PasswordVault({
           role="dialog"
           aria-modal="true"
           aria-label={editingId ? 'Edit saved service' : 'Add new password'}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm sm:p-4"
         >
-          <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-3xl border border-slate-800 bg-slate-950 p-6 shadow-2xl">
+          <div className="max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-2xl border border-slate-800 bg-slate-950 p-4 shadow-2xl sm:rounded-3xl sm:p-6">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-white">
                 {editingId ? 'Edit Service & Accounts' : 'Save New Password'}
@@ -4291,9 +4294,9 @@ export function PasswordVault({
           role="dialog"
           aria-modal="true"
           aria-label={`Add account to ${quickAddTarget.title}`}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm sm:p-4"
         >
-          <div className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-3xl border border-slate-800 bg-slate-950 p-6 shadow-2xl">
+          <div className="max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-2xl border border-slate-800 bg-slate-950 p-4 shadow-2xl sm:rounded-3xl sm:p-6">
             <div className="flex items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-2.5">
                 <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-indigo-500/25 bg-indigo-500/15 text-xs font-bold uppercase text-indigo-200">
@@ -4559,9 +4562,9 @@ export function PasswordVault({
           role="dialog"
           aria-modal="true"
           aria-label="Password Vault Recovery Settings"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm sm:p-4"
         >
-          <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-3xl border border-slate-800 bg-slate-950 p-6 shadow-2xl">
+          <div className="max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-2xl border border-slate-800 bg-slate-950 p-4 shadow-2xl sm:rounded-3xl sm:p-6">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-semibold text-white">
                 {settingsModalMode === 'upgrade'
@@ -4735,12 +4738,12 @@ export function PasswordVault({
                           size={144}
                           label="Microsoft Authenticator QR code"
                         />
-                        <div className="min-w-0 flex-1 space-y-1.5 text-[11px] text-slate-400">
+                        <div className="w-full min-w-0 flex-1 space-y-1.5 text-[11px] text-slate-400">
                           <p className="text-slate-200">
                             Scan in Microsoft Authenticator (+ → Other account):
                           </p>
-                          <div className="flex items-center gap-1.5">
-                            <code className="flex-1 truncate rounded-lg border border-slate-800 bg-black/50 px-2 py-1 font-mono text-[10px] text-emerald-300">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <code className="min-w-0 flex-1 truncate rounded-lg border border-slate-800 bg-black/50 px-2 py-1 font-mono text-[10px] text-emerald-300">
                               {settingsEnrollment.totpSecretBase32}
                             </code>
                             <button

@@ -754,20 +754,20 @@ export function VaultDashboard({
     syncStatus.conflictPasswordCount;
 
   return (
-    <div className="flex min-h-screen flex-col md:flex-row">
+    <div className="flex min-h-[100dvh] w-full max-w-full flex-col overflow-x-clip md:flex-row">
       {/* Mobile Top App Bar */}
-      <header className="sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-950/90 px-4 py-3 backdrop-blur-xl md:hidden">
+      <header className="sticky top-0 z-30 flex w-full max-w-full items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-950/90 px-3 py-2.5 backdrop-blur-xl sm:px-4 sm:py-3 md:hidden">
         <button
           type="button"
           onClick={handleGoHome}
-          className="flex min-w-0 items-center gap-2.5 text-left"
+          className="flex min-w-0 flex-1 items-center gap-2 text-left sm:gap-2.5"
         >
           <BrandLogo variant="vault" size="sm" />
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
-              <span className="text-sm font-semibold text-white">MediaVault</span>
+              <span className="truncate text-sm font-semibold text-white">MediaVault</span>
               {!effectivelyOnline ? (
-                <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200">
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200">
                   <WifiOff className="h-2.5 w-2.5" />
                   Offline
                 </span>
@@ -777,10 +777,10 @@ export function VaultDashboard({
           </div>
         </button>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
           {quota ? (
             <span
-              className={`rounded-lg border px-2 py-1 font-mono text-[10px] font-medium ${
+              className={`shrink-0 whitespace-nowrap rounded-lg border px-2 py-1 font-mono text-[10px] font-medium leading-none sm:px-2.5 sm:text-[11px] ${
                 usedPct >= 95
                   ? 'border-rose-500/40 bg-rose-500/15 text-rose-200'
                   : usedPct >= 80
@@ -797,17 +797,17 @@ export function VaultDashboard({
               type="button"
               onClick={openInstallModal}
               aria-label="Install MediaVault Mobile App"
-              className="inline-flex items-center gap-1 rounded-lg border border-indigo-400/35 bg-indigo-500/15 px-2.5 py-1.5 text-[11px] font-medium text-indigo-100"
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-indigo-400/35 bg-indigo-500/15 px-2 py-1.5 text-[11px] font-medium text-indigo-100 sm:px-2.5"
             >
-              <Smartphone className="h-3.5 w-3.5" />
-              <span>Install</span>
+              <Smartphone className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden min-[380px]:inline">Install</span>
             </button>
           ) : null}
           <button
             type="button"
             onClick={handleSignOut}
             aria-label="Sign out"
-            className="rounded-lg border border-slate-800 bg-slate-900/70 p-2 text-slate-400 hover:text-white"
+            className="shrink-0 rounded-lg border border-slate-800 bg-slate-900/70 p-2 text-slate-400 hover:text-white"
           >
             <LogOut className="h-4 w-4" />
           </button>
@@ -1007,8 +1007,11 @@ export function VaultDashboard({
       </aside>
 
       {/* Main Content */}
-      <main ref={mainRef} className="flex-1 overflow-y-auto p-4 pb-24 md:p-8 md:pb-8">
-        <div className="mx-auto mb-5 max-w-6xl">
+      <main
+        ref={mainRef}
+        className="min-w-0 flex-1 overflow-x-clip overflow-y-auto px-3.5 py-4 pb-24 sm:px-5 sm:py-5 md:p-8 md:pb-8"
+      >
+        <div className="mx-auto mb-4 w-full min-w-0 max-w-6xl sm:mb-5">
           <OfflineStatusBar
             isOnline={isOnline}
             isOfflineSession={isOfflineSession}
@@ -1031,7 +1034,7 @@ export function VaultDashboard({
             />
           </SectionErrorBoundary>
         ) : (
-          <div className="mx-auto max-w-6xl space-y-6">
+          <div className="mx-auto w-full min-w-0 max-w-6xl space-y-5 sm:space-y-6">
             {/* Upload Dropzone (Library view — includes 10 GB capacity indicator + live upload progress) */}
             {view === 'active' && (
               <UploadDropzone
@@ -1078,9 +1081,9 @@ export function VaultDashboard({
                 ))}
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {selectedIds.size > 0 && effectivelyOnline && (
-                  <div className="flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-xs">
                     <span className="font-medium text-indigo-200">{selectedIds.size} selected</span>
                     {view === 'active' && (
                       <button
@@ -1377,68 +1380,72 @@ export function VaultDashboard({
         <button
           type="button"
           onClick={() => selectMediaView('active')}
-          className={`relative flex flex-1 flex-col items-center gap-0.5 rounded-xl py-1 text-[10px] font-medium transition ${
+          className={`flex min-w-0 flex-1 flex-col items-center gap-0.5 rounded-xl py-1 text-[10px] font-medium transition ${
             section === 'media' && view === 'active'
               ? 'text-indigo-300'
               : 'text-slate-400 hover:text-slate-200'
           }`}
         >
-          <FolderOpen className="h-5 w-5" />
-          <span>Library</span>
-          {queuedUploads.length > 0 ? (
-            <span className="absolute right-4 top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[9px] font-bold text-slate-950">
-              {queuedUploads.length}
-            </span>
-          ) : null}
+          <span className="relative inline-flex">
+            <FolderOpen className="h-5 w-5" />
+            {queuedUploads.length > 0 ? (
+              <span className="absolute -right-2.5 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[9px] font-bold text-slate-950">
+                {queuedUploads.length}
+              </span>
+            ) : null}
+          </span>
+          <span className="truncate">Library</span>
         </button>
 
         <button
           type="button"
           onClick={() => selectMediaView('archived')}
-          className={`relative flex flex-1 flex-col items-center gap-0.5 rounded-xl py-1 text-[10px] font-medium transition ${
+          className={`flex min-w-0 flex-1 flex-col items-center gap-0.5 rounded-xl py-1 text-[10px] font-medium transition ${
             section === 'media' && view === 'archived'
               ? 'text-indigo-300'
               : 'text-slate-400 hover:text-slate-200'
           }`}
         >
           <Archive className="h-5 w-5" />
-          <span>Archive</span>
+          <span className="truncate">Archive</span>
         </button>
 
         <button
           type="button"
           onClick={() => selectMediaView('deleted')}
-          className={`relative flex flex-1 flex-col items-center gap-0.5 rounded-xl py-1 text-[10px] font-medium transition ${
+          className={`flex min-w-0 flex-1 flex-col items-center gap-0.5 rounded-xl py-1 text-[10px] font-medium transition ${
             section === 'media' && view === 'deleted'
               ? 'text-indigo-300'
               : 'text-slate-400 hover:text-slate-200'
           }`}
         >
           <Trash2 className="h-5 w-5" />
-          <span>Trash</span>
+          <span className="truncate">Trash</span>
         </button>
 
         <button
           type="button"
           onClick={() => setSection('passwords')}
-          className={`relative flex flex-1 flex-col items-center gap-0.5 rounded-xl py-1 text-[10px] font-medium transition ${
+          className={`flex min-w-0 flex-1 flex-col items-center gap-0.5 rounded-xl py-1 text-[10px] font-medium transition ${
             section === 'passwords'
               ? 'text-emerald-300'
               : 'text-slate-400 hover:text-slate-200'
           }`}
         >
-          <KeyRound className="h-5 w-5" />
-          <span>Passwords</span>
-          {syncStatus.pendingPasswordCount +
-            syncStatus.failedPasswordCount +
-            syncStatus.conflictPasswordCount >
-          0 ? (
-            <span className="absolute right-4 top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[9px] font-bold text-slate-950">
-              {syncStatus.pendingPasswordCount +
-                syncStatus.failedPasswordCount +
-                syncStatus.conflictPasswordCount}
-            </span>
-          ) : null}
+          <span className="relative inline-flex">
+            <KeyRound className="h-5 w-5" />
+            {syncStatus.pendingPasswordCount +
+              syncStatus.failedPasswordCount +
+              syncStatus.conflictPasswordCount >
+            0 ? (
+              <span className="absolute -right-2.5 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 text-[9px] font-bold text-slate-950">
+                {syncStatus.pendingPasswordCount +
+                  syncStatus.failedPasswordCount +
+                  syncStatus.conflictPasswordCount}
+              </span>
+            ) : null}
+          </span>
+          <span className="truncate">Passwords</span>
         </button>
       </nav>
 

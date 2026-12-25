@@ -271,10 +271,10 @@ export function MediaPreviewModal({
       onClick={onClose}
     >
       <div
-        className="flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-950 shadow-2xl"
+        className="flex max-h-[92dvh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-950 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between gap-4 border-b border-slate-800 px-5 py-3.5">
+        <div className="flex items-center justify-between gap-3 border-b border-slate-800 px-3.5 py-3 sm:gap-4 sm:px-5 sm:py-3.5">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h2 className="truncate text-sm font-semibold text-white">{activeName}</h2>
@@ -309,13 +309,13 @@ export function MediaPreviewModal({
           </button>
         </div>
 
-        <div className="relative flex flex-1 items-center justify-center overflow-auto bg-[#07090d] p-5 sm:p-6">
+        <div className="relative flex flex-1 items-center justify-center overflow-auto bg-[#07090d] p-3 sm:p-6">
           {item && prevItem && onNavigate ? (
             <button
               type="button"
               onClick={() => onNavigate(prevItem)}
               aria-label="Previous item"
-              className="absolute left-3 top-1/2 z-10 -translate-y-1/2 rounded-full border border-slate-700/80 bg-black/65 p-2 text-slate-200 backdrop-blur-sm transition hover:border-indigo-400/50 hover:bg-black/85 hover:text-white"
+              className="absolute left-2 top-1/2 z-10 -translate-y-1/2 rounded-full border border-slate-700/80 bg-black/65 p-2 text-slate-200 backdrop-blur-sm transition hover:border-indigo-400/50 hover:bg-black/85 hover:text-white sm:left-3"
             >
               <ChevronLeft className="h-5 w-5" />
             </button>
@@ -326,7 +326,7 @@ export function MediaPreviewModal({
               type="button"
               onClick={() => onNavigate(nextItem)}
               aria-label="Next item"
-              className="absolute right-3 top-1/2 z-10 -translate-y-1/2 rounded-full border border-slate-700/80 bg-black/65 p-2 text-slate-200 backdrop-blur-sm transition hover:border-indigo-400/50 hover:bg-black/85 hover:text-white"
+              className="absolute right-2 top-1/2 z-10 -translate-y-1/2 rounded-full border border-slate-700/80 bg-black/65 p-2 text-slate-200 backdrop-blur-sm transition hover:border-indigo-400/50 hover:bg-black/85 hover:text-white sm:right-3"
             >
               <ChevronRight className="h-5 w-5" />
             </button>
@@ -439,7 +439,7 @@ export function MediaPreviewModal({
           </div>
         ) : null}
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 px-5 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 px-3.5 py-3 sm:px-5">
           <div className="flex flex-wrap items-center gap-2">
             {(queuedItem || savedRecord || isOnline) ? (
               <button
@@ -478,7 +478,7 @@ export function MediaPreviewModal({
             ) : null}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {queuedItem ? (
               <>
                 {isOnline && onRetryQueued ? (

@@ -9,6 +9,12 @@
   color-scheme: dark;
 }
 
+html,
+body {
+  max-width: 100%;
+  overflow-x: clip;
+}
+
 body {
   background-color: #06080f;
   color: #f1f5f9;

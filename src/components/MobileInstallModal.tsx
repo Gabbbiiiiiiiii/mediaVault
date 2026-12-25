@@ -62,14 +62,14 @@ export function MobileInstallModal() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 backdrop-blur-sm sm:p-4"
       onClick={closeInstallModal}
     >
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby="mv-install-title"
-        className="relative max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-3xl border border-white/15 bg-slate-950/95 p-6 shadow-2xl backdrop-blur-2xl"
+        className="relative max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-2xl border border-white/15 bg-slate-950/95 p-4 shadow-2xl backdrop-blur-2xl sm:rounded-3xl sm:p-6"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-4">
@@ -95,7 +95,7 @@ export function MobileInstallModal() {
         </div>
 
         {/* Offline Capability Highlights */}
-        <div className="mt-5 grid grid-cols-3 gap-2">
+        <div className="mt-5 grid grid-cols-1 gap-2 min-[360px]:grid-cols-3">
           <div className="rounded-xl border border-white/10 bg-white/[0.03] p-2.5 text-center">
             <CloudUpload className="mx-auto h-4 w-4 text-indigo-300" />
             <p className="mt-1.5 text-[11px] font-medium text-slate-200">Offline Uploads</p>

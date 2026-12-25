@@ -670,9 +670,9 @@ export function UploadDropzone({
     batch.totalFiles > 0 ? Math.min(100, Math.round((processedCount / batch.totalFiles) * 100)) : 0;
 
   return (
-    <div className="space-y-3">
+    <div className="w-full min-w-0 space-y-3">
       {/* Always-Visible Storage & Remaining Upload Capacity Card (Mobile + Desktop) */}
-      <div className="rounded-xl border border-slate-800/90 bg-slate-950/80 p-3.5 sm:p-4">
+      <div className="w-full min-w-0 rounded-xl border border-slate-800/90 bg-slate-950/80 p-3.5 sm:p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs">
             <HardDrive
@@ -730,34 +730,34 @@ export function UploadDropzone({
         </div>
 
         {/* Estimated Remaining Upload Capacity Pills */}
-        <div className="mt-3 grid grid-cols-3 gap-2">
-          <div className="flex items-center gap-2 rounded-lg border border-slate-800/90 bg-slate-900/60 px-2.5 py-1.5">
+        <div className="mt-3 grid grid-cols-1 gap-1.5 min-[360px]:grid-cols-3 sm:gap-2">
+          <div className="flex min-w-0 items-center gap-1.5 rounded-lg border border-slate-800/90 bg-slate-900/60 px-2 py-1.5 sm:gap-2 sm:px-2.5">
             <ImageIcon className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
-            <div className="min-w-0">
-              <p className="truncate text-[11px] font-semibold text-slate-100">
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-[10px] font-semibold text-slate-100 sm:text-[11px]">
                 {quota ? `${formatEstimatedCount(capacity.estimatedPhotos)} photos` : '…'}
               </p>
-              <p className="text-[9px] text-slate-500">~2.5 MB avg</p>
+              <p className="truncate text-[9px] text-slate-500">~2.5 MB avg</p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 rounded-lg border border-slate-800/90 bg-slate-900/60 px-2.5 py-1.5">
+          <div className="flex min-w-0 items-center gap-1.5 rounded-lg border border-slate-800/90 bg-slate-900/60 px-2 py-1.5 sm:gap-2 sm:px-2.5">
             <Film className="h-3.5 w-3.5 shrink-0 text-sky-300" />
-            <div className="min-w-0">
-              <p className="truncate text-[11px] font-semibold text-slate-100">
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-[10px] font-semibold text-slate-100 sm:text-[11px]">
                 {quota ? `${formatEstimatedCount(capacity.estimatedVideos)} videos` : '…'}
               </p>
-              <p className="text-[9px] text-slate-500">~50 MB avg</p>
+              <p className="truncate text-[9px] text-slate-500">~50 MB avg</p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 rounded-lg border border-slate-800/90 bg-slate-900/60 px-2.5 py-1.5">
+          <div className="flex min-w-0 items-center gap-1.5 rounded-lg border border-slate-800/90 bg-slate-900/60 px-2 py-1.5 sm:gap-2 sm:px-2.5">
             <FileText className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
-            <div className="min-w-0">
-              <p className="truncate text-[11px] font-semibold text-slate-100">
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-[10px] font-semibold text-slate-100 sm:text-[11px]">
                 {quota ? `${formatEstimatedCount(capacity.estimatedFiles)} files` : '…'}
               </p>
-              <p className="text-[9px] text-slate-500">~5 MB avg</p>
+              <p className="truncate text-[9px] text-slate-500">~5 MB avg</p>
             </div>
           </div>
         </div>
@@ -827,7 +827,7 @@ export function UploadDropzone({
             inputRef.current?.click();
           }
         }}
-        className={`flex flex-col items-center justify-center rounded-xl border border-dashed px-6 py-6 text-center transition ${
+        className={`flex flex-col items-center justify-center rounded-xl border border-dashed px-4 py-5 text-center transition sm:px-6 sm:py-6 ${
           capacity.isFull
             ? 'cursor-not-allowed border-rose-500/35 bg-rose-500/[0.04] opacity-75'
             : batch.active
@@ -849,7 +849,7 @@ export function UploadDropzone({
                   ? `Uploading ${processedCount} of ${batch.totalFiles} files (${overallPct}%)…`
                   : `Saving ${processedCount} of ${batch.totalFiles} files offline (${overallPct}%)…`}
             </p>
-            <p className="mt-1 max-w-md truncate text-xs text-indigo-200/80">
+            <p className="mt-1 max-w-full truncate text-xs text-indigo-200/80 sm:max-w-md">
               {batch.currentFileName
                 ? `${batch.currentStage} · ${batch.currentFileName}`
                 : batch.currentStage}
@@ -1068,7 +1068,7 @@ export function UploadDropzone({
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-[4.75rem] left-1/2 z-40 w-[calc(100%-1.5rem)] max-w-md -translate-x-1/2 rounded-2xl border border-indigo-400/40 bg-slate-950/95 px-4 py-3 shadow-2xl backdrop-blur-xl md:bottom-5 md:left-auto md:right-6 md:translate-x-0"
+          className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] left-1/2 z-40 w-[calc(100%-1.5rem)] max-w-md -translate-x-1/2 rounded-2xl border border-indigo-400/40 bg-slate-950/95 px-3.5 py-3 shadow-2xl backdrop-blur-xl sm:px-4 md:bottom-5 md:left-auto md:right-6 md:translate-x-0"
         >
           <div className="flex items-center justify-between gap-3">
             <div className="flex min-w-0 items-center gap-2.5">

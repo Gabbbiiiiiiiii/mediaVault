@@ -262,7 +262,7 @@ export function AuthGate({
           '--spot-y': '38vh',
         } as React.CSSProperties
       }
-      className="relative isolate flex min-h-screen flex-col overflow-hidden bg-[#06080f] text-slate-100"
+      className="relative isolate flex min-h-[100dvh] w-full max-w-full flex-col overflow-x-clip bg-[#06080f] text-slate-100"
     >
       {/* Full-bleed self-hosted dark luxury background cover (strictly img-src 'self') */}
       <div className="pointer-events-none fixed inset-0 -z-20 overflow-hidden">
@@ -291,16 +291,16 @@ export function AuthGate({
       </div>
 
       {/* Top Glass Header */}
-      <header className="relative z-10 mx-auto flex w-full max-w-7xl items-center justify-between px-6 py-5 sm:px-8">
+      <header className="relative z-10 mx-auto flex w-full max-w-7xl items-center justify-between gap-2 px-4 py-4 sm:px-8 sm:py-5">
         <Link
           href="/"
           title="MediaVault Home"
-          className="group flex items-center gap-3 rounded-xl p-1 -m-1 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60"
+          className="group flex min-w-0 items-center gap-2.5 rounded-xl p-1 -m-1 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/60 sm:gap-3"
         >
           <BrandLogo variant="vault" size="md" />
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <span className="text-base font-semibold tracking-tight text-white transition group-hover:text-indigo-200">
+              <span className="truncate text-base font-semibold tracking-tight text-white transition group-hover:text-indigo-200">
                 MediaVault
               </span>
               <span className="hidden rounded-full border border-emerald-400/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300 sm:inline-flex sm:items-center sm:gap-1">
@@ -308,19 +308,22 @@ export function AuthGate({
                 Zero-Public R2
               </span>
             </div>
-            <p className="text-[11px] text-slate-400">Private Cloud Media &amp; File Vault</p>
+            <p className="hidden truncate text-[11px] text-slate-400 min-[390px]:block">
+              Private Cloud Media &amp; File Vault
+            </p>
           </div>
         </Link>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">
           {!isInstalled ? (
             <button
               type="button"
               onClick={openInstallModal}
-              className="inline-flex items-center gap-1.5 rounded-full border border-indigo-400/30 bg-indigo-500/15 px-3.5 py-2 text-xs font-medium text-indigo-100 backdrop-blur-md transition hover:border-indigo-300/50 hover:bg-indigo-500/25 active:scale-[0.98]"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-indigo-400/30 bg-indigo-500/15 px-3 py-2 text-xs font-medium text-indigo-100 backdrop-blur-md transition hover:border-indigo-300/50 hover:bg-indigo-500/25 active:scale-[0.98] sm:px-3.5"
             >
-              <Smartphone className="h-3.5 w-3.5 text-indigo-300" />
-              <span>Get Mobile App</span>
+              <Smartphone className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
+              <span className="hidden sm:inline">Get Mobile App</span>
+              <span className="sm:hidden">App</span>
             </button>
           ) : null}
           <span className="hidden items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs text-slate-300 backdrop-blur-md lg:inline-flex">
@@ -332,20 +335,20 @@ export function AuthGate({
               type="button"
               disabled={busy || !isOnline}
               onClick={() => void handleGoogleSignIn()}
-              className="inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 px-4 py-2 text-xs font-medium text-white backdrop-blur-md transition hover:border-white/25 hover:bg-white/15 active:scale-[0.98] disabled:opacity-50"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-white/15 bg-white/10 px-3.5 py-2 text-xs font-medium text-white backdrop-blur-md transition hover:border-white/25 hover:bg-white/15 active:scale-[0.98] disabled:opacity-50 sm:gap-2 sm:px-4"
             >
               <span>Sign in</span>
-              <ArrowRight className="h-3.5 w-3.5" />
+              <ArrowRight className="h-3.5 w-3.5 shrink-0" />
             </button>
           ) : null}
         </div>
       </header>
 
       {/* Main Split Interactive Hero */}
-      <main className="relative z-10 mx-auto flex w-full max-w-7xl flex-1 items-center px-6 py-8 sm:px-8 lg:py-12">
-        <div className="grid w-full items-center gap-10 lg:grid-cols-12 lg:gap-12">
+      <main className="relative z-10 mx-auto flex w-full max-w-7xl flex-1 items-center px-4 py-6 sm:px-8 sm:py-8 lg:py-12">
+        <div className="grid w-full min-w-0 items-center gap-8 lg:grid-cols-12 lg:gap-12">
           {/* Left Column: Editorial Headline + Interactive Security Pipeline Explorer */}
-          <section className="space-y-7 lg:col-span-7">
+          <section className="min-w-0 space-y-6 sm:space-y-7 lg:col-span-7">
             <div className="space-y-4">
               <div className="inline-flex items-center gap-2 rounded-full border border-indigo-400/25 bg-indigo-500/10 px-3.5 py-1.5 text-xs font-medium text-indigo-200 backdrop-blur-md">
                 <Sparkles className="h-3.5 w-3.5 text-indigo-300" />
@@ -584,31 +587,31 @@ export function AuthGate({
                     </div>
 
                     <div className="space-y-1.5 rounded-lg border border-white/10 bg-black/40 p-3.5 font-mono text-[11px]">
-                      <div className="flex justify-between gap-3">
+                      <div className="flex flex-wrap justify-between gap-x-3 gap-y-0.5">
                         <span className="text-slate-500">Content-Disposition</span>
                         <span
-                          className={
+                          className={`break-all text-right ${
                             deliveryMode === 'attachment' ? 'text-amber-300' : 'text-emerald-300'
-                          }
+                          }`}
                         >
                           {deliveryMode === 'attachment'
                             ? 'attachment; filename="sanitized.pdf"'
                             : 'inline; filename="photo.webp"'}
                         </span>
                       </div>
-                      <div className="flex justify-between gap-3">
+                      <div className="flex flex-wrap justify-between gap-x-3 gap-y-0.5">
                         <span className="text-slate-500">X-Content-Type-Options</span>
                         <span className="text-indigo-200">nosniff</span>
                       </div>
-                      <div className="flex justify-between gap-3">
+                      <div className="flex flex-wrap justify-between gap-x-3 gap-y-0.5">
                         <span className="text-slate-500">Referrer-Policy</span>
                         <span className="text-indigo-200">no-referrer</span>
                       </div>
-                      <div className="flex justify-between gap-3">
+                      <div className="flex flex-wrap justify-between gap-x-3 gap-y-0.5">
                         <span className="text-slate-500">Cache-Control (/api/*)</span>
                         <span className="text-indigo-200">private, no-store, max-age=0</span>
                       </div>
-                      <div className="flex justify-between gap-3">
+                      <div className="flex flex-wrap justify-between gap-x-3 gap-y-0.5">
                         <span className="text-slate-500">Signed R2 URL Expiry</span>
                         <span className="text-sky-300">600s · owner-verified only</span>
                       </div>
@@ -620,8 +623,8 @@ export function AuthGate({
           </section>
 
           {/* Right Column: Elevated Frosted-Glass Google-Only Sign-In Vault Card */}
-          <section className="lg:col-span-5">
-            <div className="relative overflow-hidden rounded-3xl border border-white/15 bg-slate-950/65 p-7 shadow-[0_28px_90px_rgba(0,0,0,0.72)] backdrop-blur-2xl sm:p-8">
+          <section className="min-w-0 lg:col-span-5">
+            <div className="relative overflow-hidden rounded-3xl border border-white/15 bg-slate-950/65 p-5 shadow-[0_28px_90px_rgba(0,0,0,0.72)] backdrop-blur-2xl sm:p-8">
               {/* Subtle top specular rim highlight */}
               <div className="pointer-events-none absolute inset-x-8 top-0 h-px bg-gradient-to-r from-transparent via-indigo-400/70 to-transparent" />
 
@@ -706,7 +709,7 @@ export function AuthGate({
               )}
 
               {/* Active Security Spec Grid */}
-              <div className="mt-7 grid grid-cols-2 gap-2.5 border-t border-white/10 pt-6">
+              <div className="mt-7 grid grid-cols-1 gap-2.5 border-t border-white/10 pt-6 min-[360px]:grid-cols-2">
                 {SECURITY_PILLS.map(({ label, detail, icon: Icon }) => (
                   <div
                     key={label}
